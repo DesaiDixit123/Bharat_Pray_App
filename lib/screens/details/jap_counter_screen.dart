@@ -642,7 +642,7 @@ class _JapCounterScreenState extends State<JapCounterScreen> {
     }
 
     final Widget destination;
-    final selectedShape = (entry.particleShape ?? '').toLowerCase();
+    final selectedShape = (preChantSelection?.revealEffectId ?? entry.particleShape ?? '').toLowerCase();
     if (selectedShape == 'dhup' || selectedShape == 'dhoop_smoke_reveal') {
       destination = DhupJapScreen(entry: entry, preChantSelection: preChantSelection);
     } else if (selectedShape == 'jal') {
@@ -779,9 +779,29 @@ class _JapCounterScreenState extends State<JapCounterScreen> {
             displayName: result.displayName,
             coverImageFile: File(result.coverImagePath),
             godImageFile: File(result.godImagePath),
+            darshanImageFiles: result.darshanLocalPaths
+                .where((p) => p.isNotEmpty && File(p).existsSync())
+                .map((p) => File(p))
+                .toList(),
+            existingDarshanImages: result.existingDarshanKeys,
+            existingDarshanImageVideos: result.existingDarshanVideos,
             audioFile: result.audioFilePath.isNotEmpty && File(result.audioFilePath).existsSync()
                 ? File(result.audioFilePath)
                 : null,
+            voiceOptionFiles: result.voiceLocalPaths
+                .where((p) => p.isNotEmpty && File(p).existsSync())
+                .map((p) => File(p))
+                .toList(),
+            voiceOptionMeta: result.voiceLocalNames
+                .map((n) => <String, dynamic>{'name': n, 'title': 'Custom Chant Voice'})
+                .toList(),
+            existingVoiceOptions: result.voiceRemoteOptions,
+            backgroundSongFiles: result.bgSongLocalPaths
+                .where((p) => p.isNotEmpty && File(p).existsSync())
+                .map((p) => File(p))
+                .toList(),
+            backgroundSongNames: result.bgSongLocalNames,
+            existingBackgroundSongs: result.bgSongRemoteOptions,
             targetCount: result.chantCount,
             particleShape: result.particleEffect,
             revealEffect: result.particleEffect,
@@ -806,6 +826,8 @@ class _JapCounterScreenState extends State<JapCounterScreen> {
               resolvedAudio = serverRes['shlokAudio'].toString();
             }
           }
+          // Refresh from backend so full darshanImages, voiceOptions, backgroundSongs & AI videos are synced!
+          _fetchJaps();
         } catch (e) {
           debugPrint('[JapCounterScreen] Server createCustomJap failed, saved offline: $e');
         } finally {

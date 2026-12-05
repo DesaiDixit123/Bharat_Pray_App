@@ -83,6 +83,7 @@ class _JapPreChantSetupSheetState extends State<JapPreChantSetupSheet> {
   late final List<JapBackgroundSong> _songChoices;
 
   int _selectedImageIndex = 0;
+  String _selectedRevealEffectId = 'cinematic';
   int _selectedCustomVoiceIndex = 0;
   String _selectedVoiceEffectId = 'deep_meditative';
   int _selectedSongIndex = 0; // 0 = first song (or Off if none)
@@ -98,6 +99,12 @@ class _JapPreChantSetupSheetState extends State<JapPreChantSetupSheet> {
       name: widget.entry.displayName.isNotEmpty ? widget.entry.displayName : widget.entry.name,
       shlokText: widget.entry.mantraText.isNotEmpty ? widget.entry.mantraText : widget.entry.shlokText,
     );
+
+    final initialShape = (widget.entry.particleShape ?? '').toLowerCase();
+    _selectedRevealEffectId =
+        (initialShape == 'dhup' || initialShape == 'dhoop_smoke_reveal')
+            ? 'dhup'
+            : 'cinematic';
 
     // 1. Collect up to 6 image choices
     final imgs = <String>[];
@@ -260,6 +267,68 @@ class _JapPreChantSetupSheetState extends State<JapPreChantSetupSheet> {
     );
   }
 
+  Widget _buildRevealEffectCard({
+    required String id,
+    required String emoji,
+    required String title,
+    required String subtitle,
+  }) {
+    final bool selected = _selectedRevealEffectId == id;
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        setState(() => _selectedRevealEffectId = id);
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xFFFFF8EC) : Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: selected ? const Color(0xFFFF7700) : const Color(0xFFEBE2D5),
+            width: selected ? 1.8 : 1.0,
+          ),
+          boxShadow: selected
+              ? [BoxShadow(color: const Color(0xFFFF7700).withValues(alpha: 0.14), blurRadius: 8)]
+              : null,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(emoji, style: const TextStyle(fontSize: 20)),
+                if (selected)
+                  const Icon(Icons.check_circle_rounded, color: Color(0xFFFF7700), size: 18),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              title,
+              style: GoogleFonts.outfit(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: selected ? const Color(0xFFD97706) : const Color(0xFF2E2A36),
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              subtitle,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: GoogleFonts.outfit(
+                fontSize: 10.5,
+                color: const Color(0xFF7B6B5A),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final maxH = MediaQuery.of(context).size.height * 0.86;
@@ -310,7 +379,7 @@ class _JapPreChantSetupSheetState extends State<JapPreChantSetupSheet> {
                         ),
                       ),
                       Text(
-                        'Choose Darshan Image, Voice Effect & Instrumental',
+                        'Choose Image, Reveal Effect, Voice & Instrumental',
                         style: GoogleFonts.outfit(
                           fontSize: 11.5,
                           color: const Color(0xFF7B6B5A),
@@ -422,9 +491,43 @@ class _JapPreChantSetupSheetState extends State<JapPreChantSetupSheet> {
 
                   const SizedBox(height: 18),
 
-                  // ── SECTION 2: SELECT VOICE (Uploaded Voices if present, else Voice Effects) ──
+                  // ── SECTION 2: SELECT REVEAL EFFECT ──
                   Text(
-                    _customVoiceChoices.isNotEmpty ? '2. Select Chant Voice' : '2. Select Voice Effect',
+                    '2. Select Reveal Effect',
+                    style: GoogleFonts.outfit(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: const Color(0xFF3E1F07),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _buildRevealEffectCard(
+                          id: 'cinematic',
+                          emoji: '🕉️',
+                          title: 'Divine Reveal',
+                          subtitle: 'Golden glow & flying mantra',
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _buildRevealEffectCard(
+                          id: 'dhup',
+                          emoji: '🪔',
+                          title: 'Dhoop Smoke',
+                          subtitle: 'Sacred temple incense smoke',
+                        ),
+                      ),
+                    ],
+                  ),
+
+                  const SizedBox(height: 18),
+
+                  // ── SECTION 3: SELECT VOICE (Uploaded Voices if present, else Voice Effects) ──
+                  Text(
+                    _customVoiceChoices.isNotEmpty ? '3. Select Chant Voice' : '3. Select Voice Effect',
                     style: GoogleFonts.outfit(
                       fontSize: 14,
                       fontWeight: FontWeight.w700,
@@ -560,9 +663,9 @@ class _JapPreChantSetupSheetState extends State<JapPreChantSetupSheet> {
 
                   const SizedBox(height: 14),
 
-                  // ── SECTION 3: SELECT BACKGROUND INSTRUMENTAL SONG (with Preview ▶) ──
+                  // ── SECTION 4: SELECT BACKGROUND INSTRUMENTAL SONG (with Preview ▶) ──
                   Text(
-                    '3. Background Instrumental Song',
+                    '4. Background Instrumental Song',
                     style: GoogleFonts.outfit(
                       fontSize: 14,
                       fontWeight: FontWeight.w700,
@@ -663,6 +766,7 @@ class _JapPreChantSetupSheetState extends State<JapPreChantSetupSheet> {
                       context,
                       JapPreChantSelection(
                         selectedImageUrl: _imageChoices[_selectedImageIndex],
+                        revealEffectId: _selectedRevealEffectId,
                         voiceEffectId: _selectedVoiceEffectId,
                         selectedVoiceAudioUrl: chosenVoiceUrl,
                         backgroundSongUrl: chosenSong.url.isNotEmpty ? chosenSong.url : null,

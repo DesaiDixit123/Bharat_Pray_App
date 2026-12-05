@@ -6,12 +6,15 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:async';
 import 'dart:io';
 
 import '../../services/api_service.dart';
 import '../../services/jap_voice_service.dart';
 import '../../services/yatra_personal_chat_service.dart';
 import '../../widgets/jap/custom_jap_preview_sheet.dart';
+import '../../widgets/jap/jap_audio_source_trimmer_sheet.dart';
+import '../../widgets/jap/custom_darshan_video_preview_dialog.dart';
 import 'notification_screen.dart';
 import 'messages_screen.dart';
 
@@ -29,12 +32,21 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
   // Images
   File? _coverImage;
   File? _godImage;
+  // Multiple Chant Darshan Images (Up to 6 — auto-generates Gemini AI Live Darshan video in background!)
+  final List<Map<String, dynamic>> _darshanGallery = []; // { file, localPath, imageKey, videoUrl, videoStatus }
+  // Multiple Chant Voices (Local files OR YouTube trimmed MP3s)
+  final List<Map<String, dynamic>> _customVoices = []; // { name, localPath, serverKey, previewUrl }
+  // Multiple Background Instrumental Songs (Local files OR YouTube trimmed MP3s)
+  final List<Map<String, dynamic>> _customBgSongs = []; // { name, localPath, serverKey, previewUrl }
+  String? _playingListKey; // 'v:0' | 'bg:0'
 
   // Text controllers
   final _nameController = TextEditingController();
   final _displayNameController = TextEditingController();
   final _mantraController = TextEditingController();
   final _chantCountController = TextEditingController(text: '108');
+  final _descriptionController = TextEditingController();
+  Timer? _darshanVideoPollTimer;
 
   // Audio toggles & Background Dhun selection
   bool _voiceEnabled = true;
@@ -79,7 +91,7 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
 
   // Dropdowns
   String? _selectedCategory;
-  String? _selectedParticleEffect;
+  String? _selectedParticleEffect = 'cinematic';
 
   final ImagePicker _picker = ImagePicker();
 
@@ -245,15 +257,33 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
   void dispose() {
     YatraPersonalChatService().unreadMessageCount.removeListener(_onUnreadMessagesChanged);
     _isActive = false;
+    _darshanVideoPollTimer?.cancel();
     _nameController.dispose();
     _displayNameController.dispose();
     _mantraController.dispose();
     _chantCountController.dispose();
+    _descriptionController.dispose();
     _dhunPreviewPlayer.stop();
     _dhunPreviewPlayer.dispose();
     _chantPreviewPlayer.stop();
     _chantPreviewPlayer.dispose();
     super.dispose();
+  }
+
+  void _openEffectPreview(String effectId) {
+    final previewImg = _darshanGallery.isNotEmpty
+        ? (_darshanGallery.first['localPath'] ?? '').toString()
+        : _godImage?.path;
+    final targetVal = effectId == 'dhup' ? 'dhup' : 'ram';
+    final matchedEffect = CustomJapEffect.all.firstWhere(
+      (e) => e.value == targetVal,
+      orElse: () => CustomJapEffect.all.first,
+    );
+    CustomJapPreviewSheet.show(
+      context,
+      effect: matchedEffect,
+      imagePath: previewImg,
+    );
   }
 
   // ─── Pick image with source choice popup ─────────────────────────────────
@@ -884,8 +914,8 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
       _showError('Please upload Cover Image');
       return;
     }
-    if (_godImage == null) {
-      _showError('Please upload God Image');
+    if (_darshanGallery.isEmpty && _godImage == null) {
+      _showError('Please upload at least 1 Chant Darshan Image');
       return;
     }
     if (_selectedCategory == null) {
@@ -893,7 +923,7 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
       return;
     }
     if (_selectedParticleEffect == null || _selectedParticleEffect!.isEmpty) {
-      _showError('Please select Jap');
+      _showError('Please select Reveal Effect');
       return;
     }
     final chantCount = int.tryParse(_chantCountController.text.trim());
@@ -904,11 +934,76 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
 
     _clearDraftPaths();
 
+    final primaryGodPath = _darshanGallery.isNotEmpty
+        ? (_darshanGallery.first['localPath'] ?? '').toString()
+        : (_godImage?.path ?? '');
+
+    final darshanLocalPaths = _darshanGallery
+        .where((e) => (e['imageKey'] ?? '').toString().isEmpty && (e['localPath'] ?? '').toString().isNotEmpty)
+        .map((e) => e['localPath'].toString())
+        .toList();
+    final existingDarshanKeys = _darshanGallery
+        .where((e) => (e['imageKey'] ?? '').toString().isNotEmpty)
+        .map((e) => e['imageKey'].toString())
+        .toList();
+    final existingDarshanVids = _darshanGallery
+        .where((e) => (e['imageKey'] ?? '').toString().isNotEmpty && (e['videoUrl'] ?? '').toString().isNotEmpty)
+        .map((e) => <String, dynamic>{
+              'imageUrl': e['imageKey'].toString(),
+              'videoUrl': e['videoUrl'].toString(),
+              'status': (e['videoStatus'] ?? 'generating').toString(),
+            })
+        .toList();
+
+    final voiceLocalPaths = <String>[];
+    final voiceLocalNames = <String>[];
+    final voiceRemoteOpts = <Map<String, dynamic>>[];
+    for (final v in _customVoices) {
+      final sKey = (v['serverKey'] ?? '').toString();
+      final lPath = (v['localPath'] ?? '').toString();
+      final vName = (v['name'] ?? 'Chant Voice').toString();
+      if (sKey.isNotEmpty) {
+        voiceRemoteOpts.add({
+          'id': 'yt_voice_${DateTime.now().millisecondsSinceEpoch}_${voiceRemoteOpts.length}',
+          'name': vName,
+          'title': 'Custom Chant Voice',
+          'audioUrl': sKey,
+        });
+      } else if (lPath.isNotEmpty) {
+        voiceLocalPaths.add(lPath);
+        voiceLocalNames.add(vName);
+      }
+    }
+
+    final bgLocalPaths = <String>[];
+    final bgLocalNames = <String>[];
+    final bgRemoteOpts = <Map<String, dynamic>>[];
+    for (final s in _customBgSongs) {
+      final sKey = (s['serverKey'] ?? '').toString();
+      final lPath = (s['localPath'] ?? '').toString();
+      final sName = (s['name'] ?? 'Instrumental').toString();
+      if (sKey.isNotEmpty) {
+        bgRemoteOpts.add({'name': sName, 'url': sKey});
+      } else if (lPath.isNotEmpty) {
+        bgLocalPaths.add(lPath);
+        bgLocalNames.add(sName);
+      }
+    }
+
     Navigator.pop(
       context,
       CustomJapDetails(
         coverImagePath: _coverImage!.path,
-        godImagePath: _godImage!.path,
+        godImagePath: primaryGodPath,
+        darshanLocalPaths: darshanLocalPaths,
+        existingDarshanKeys: existingDarshanKeys,
+        existingDarshanVideos: existingDarshanVids,
+        voiceLocalPaths: voiceLocalPaths,
+        voiceLocalNames: voiceLocalNames,
+        voiceRemoteOptions: voiceRemoteOpts,
+        bgSongLocalPaths: bgLocalPaths,
+        bgSongLocalNames: bgLocalNames,
+        bgSongRemoteOptions: bgRemoteOpts,
         name: name,
         displayName: displayName,
         mantraText: mantraText,
@@ -923,6 +1018,279 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
         particleEffect: _selectedParticleEffect!,
       ),
     );
+  }
+
+  void _startDarshanVideoPolling() {
+    _darshanVideoPollTimer?.cancel();
+    _darshanVideoPollTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
+      if (!mounted) return;
+      final generatingItems = _darshanGallery
+          .where((e) =>
+              (e['imageKey'] ?? '').toString().isNotEmpty &&
+              (e['videoStatus'] ?? '').toString() == 'generating')
+          .toList();
+      if (generatingItems.isEmpty) {
+        _darshanVideoPollTimer?.cancel();
+        return;
+      }
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final token = prefs.getString('auth_token') ?? prefs.getString('token') ?? '';
+        if (token.isEmpty) return;
+        final keys = generatingItems.map((e) => e['imageKey'].toString()).toList();
+        final statusMap = await ApiService.getCustomDarshanVideoStatus(token, imageKeys: keys);
+        if (!mounted) return;
+        setState(() {
+          for (final item in _darshanGallery) {
+            final k = (item['imageKey'] ?? '').toString();
+            final st = statusMap[k];
+            if (st is Map) {
+              item['videoStatus'] = (st['status'] ?? item['videoStatus']).toString();
+              if ((st['videoUrl'] ?? '').toString().isNotEmpty) {
+                item['videoUrl'] = st['videoUrl'].toString();
+              }
+            }
+          }
+        });
+      } catch (_) {}
+    });
+  }
+
+  void _showMultiImageSourcePopup() {
+    if (_darshanGallery.length >= 6) {
+      _showError('Maximum 6 Chant Darshan images allowed.');
+      return;
+    }
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
+        decoration: const BoxDecoration(
+          color: Color(0xFFFFFCF7),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE5D7C4),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              'Add Chant Darshan Photo',
+              style: GoogleFonts.outfit(fontSize: 16, fontWeight: FontWeight.w700, color: const Color(0xFF2E2A36)),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Choose from Gallery (multiple) or Take Photo with Camera',
+              style: GoogleFonts.outfit(fontSize: 12, color: const Color(0xFF7B6B5A)),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: GestureDetector(
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _pickMultiDarshanImages(fromCamera: false);
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFFEBE2D5)),
+                      ),
+                      child: Column(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFFF3E0),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Icon(Icons.photo_library_rounded, color: Color(0xFFFF7700), size: 24),
+                          ),
+                          const SizedBox(height: 8),
+                          Text('Browse Gallery', style: GoogleFonts.outfit(fontSize: 13.5, fontWeight: FontWeight.w700, color: const Color(0xFF2E2A36))),
+                          Text('Select up to ${6 - _darshanGallery.length} photos', style: GoogleFonts.outfit(fontSize: 10.5, color: const Color(0xFF7B6B5A))),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: GestureDetector(
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _pickMultiDarshanImages(fromCamera: true);
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFFEBE2D5)),
+                      ),
+                      child: Column(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFEFF6FF),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Icon(Icons.camera_alt_rounded, color: Color(0xFF2563EB), size: 24),
+                          ),
+                          const SizedBox(height: 8),
+                          Text('Take Photo', style: GoogleFonts.outfit(fontSize: 13.5, fontWeight: FontWeight.w700, color: const Color(0xFF2E2A36))),
+                          Text('Capture with Camera', style: GoogleFonts.outfit(fontSize: 10.5, color: const Color(0xFF7B6B5A))),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickMultiDarshanImages({bool fromCamera = false}) async {
+    if (_isPickingImage) return;
+    final remaining = 6 - _darshanGallery.length;
+    if (remaining <= 0) {
+      _showError('Maximum 6 Chant Darshan images allowed.');
+      return;
+    }
+    _isPickingImage = true;
+    try {
+      List<XFile> picked = [];
+      if (fromCamera) {
+        final single = await _picker.pickImage(source: ImageSource.camera, imageQuality: 85, maxWidth: 1200);
+        if (single != null) picked = [single];
+      } else {
+        picked = await _picker.pickMultiImage(imageQuality: 85, maxWidth: 1200);
+      }
+      if (picked.isEmpty || !mounted) return;
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('auth_token') ?? prefs.getString('token') ?? '';
+      final deityName = _nameController.text.trim();
+
+      for (final xFile in picked.take(remaining)) {
+        final file = File(xFile.path);
+        final item = <String, dynamic>{
+          'file': file,
+          'localPath': file.path,
+          'imageKey': '',
+          'videoUrl': '',
+          'videoStatus': token.isNotEmpty ? 'generating' : 'pending',
+        };
+        setState(() {
+          _darshanGallery.add(item);
+          _godImage ??= file;
+        });
+
+        // Start Gemini AI Live Darshan Video in background immediately!
+        if (token.isNotEmpty) {
+          ApiService.uploadCustomDarshanImage(
+            token,
+            imageFile: file,
+            deityName: deityName,
+          ).then((data) {
+            if (!mounted) return;
+            setState(() {
+              item['imageKey'] = (data['imageKey'] ?? '').toString();
+              item['videoUrl'] = (data['videoUrl'] ?? '').toString();
+              item['videoStatus'] = (data['status'] ?? 'generating').toString();
+            });
+            _startDarshanVideoPolling();
+          }).catchError((e) {
+            debugPrint('[UploadGodPhoto] Background AI video start error: $e');
+          });
+        }
+      }
+    } finally {
+      _isPickingImage = false;
+    }
+  }
+
+  Future<void> _openAudioSourcePopup({required bool isBackgroundSong}) async {
+    final res = await JapAudioSourceTrimmerSheet.show(
+      context,
+      isBackgroundSong: isBackgroundSong,
+    );
+    if (res == null || !mounted) return;
+    if (res.browseLocal) {
+      try {
+        final result = await _audioPickerChannel.invokeMethod<Map>('pickAudio');
+        if (result == null || !mounted) return;
+        final path = (result['path'] ?? '').toString();
+        final name = (result['name'] ?? (isBackgroundSong ? 'Instrumental Song' : 'Chant Voice')).toString();
+        if (path.isEmpty) return;
+        final cleanName = name.replaceAll(RegExp(r'\.[^.]+$'), '').trim();
+        setState(() {
+          final entry = {
+            'name': cleanName.isNotEmpty ? cleanName : name,
+            'localPath': path,
+            'serverKey': '',
+            'previewUrl': path,
+          };
+          if (isBackgroundSong) {
+            if (_customBgSongs.length < 10) _customBgSongs.add(entry);
+          } else {
+            if (_customVoices.length < 10) _customVoices.add(entry);
+          }
+        });
+      } catch (e) {
+        _showError('Could not pick audio file: $e');
+      }
+    } else if (res.serverKey != null && res.serverKey!.isNotEmpty) {
+      setState(() {
+        final entry = {
+          'name': res.name ?? (isBackgroundSong ? 'YouTube Instrumental' : 'YouTube Chant Voice'),
+          'localPath': '',
+          'serverKey': res.serverKey!,
+          'previewUrl': res.audioUrl ?? '',
+        };
+        if (isBackgroundSong) {
+          if (_customBgSongs.length < 10) _customBgSongs.add(entry);
+        } else {
+          if (_customVoices.length < 10) _customVoices.add(entry);
+        }
+      });
+    }
+  }
+
+  Future<void> _toggleListAudioPreview(String key, String urlOrPath) async {
+    if (_playingListKey == key) {
+      await _chantPreviewPlayer.stop();
+      if (mounted) setState(() => _playingListKey = null);
+      return;
+    }
+    try {
+      await _chantPreviewPlayer.stop();
+      setState(() => _playingListKey = key);
+      if (urlOrPath.startsWith('http://') || urlOrPath.startsWith('https://')) {
+        await _chantPreviewPlayer.play(UrlSource(urlOrPath));
+      } else {
+        await _chantPreviewPlayer.play(DeviceFileSource(urlOrPath));
+      }
+    } catch (_) {
+      if (mounted) setState(() => _playingListKey = null);
+    }
   }
 
   void _showError(String msg) {
@@ -971,12 +1339,142 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
                       ),
                       const SizedBox(height: 16),
 
-                      // 2. God Image — full width
-                      _buildImageCard(
-                        label: 'God Image',
-                        image: _godImage,
-                        onTap: () => _showImagePickerPopup(isCover: false),
-                        onClear: () => setState(() => _godImage = null),
+                      // 2. Chant Darshan Images Gallery (Up to 6 Images — Auto Gemini AI Live Darshan Video!)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          _sectionLabel('Chant Darshan Images (${_darshanGallery.length}/6)', isRequired: true),
+                          if (_darshanGallery.length < 6)
+                            GestureDetector(
+                              onTap: _showMultiImageSourcePopup,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFFF7700),
+                                  borderRadius: BorderRadius.circular(18),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.add_photo_alternate_rounded, color: Colors.white, size: 14),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '+ Add Images',
+                                      style: GoogleFonts.outfit(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Upload up to 6 deity photos. AI Live Darshan video generates automatically in background for each!',
+                        style: GoogleFonts.outfit(fontSize: 11, color: const Color(0xFF7B6B5A)),
+                      ),
+                      const SizedBox(height: 10),
+                      GridView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        itemCount: 6,
+                        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 3,
+                          crossAxisSpacing: 8,
+                          mainAxisSpacing: 8,
+                          childAspectRatio: 0.68,
+                        ),
+                        itemBuilder: (context, idx) {
+                          if (idx < _darshanGallery.length) {
+                            final item = _darshanGallery[idx];
+                            final file = item['file'] as File;
+                            final vStatus = (item['videoStatus'] ?? '').toString();
+                            return Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(14),
+                                  child: Image.file(file, fit: BoxFit.cover, cacheWidth: 360),
+                                ),
+                                Positioned(
+                                  top: 5,
+                                  left: 5,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: Colors.black.withValues(alpha: 0.6),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text('#${idx + 1}', style: GoogleFonts.outfit(fontSize: 10, fontWeight: FontWeight.w700, color: Colors.white)),
+                                  ),
+                                ),
+                                Positioned(
+                                  top: 4,
+                                  right: 4,
+                                  child: GestureDetector(
+                                    onTap: () => setState(() {
+                                      _darshanGallery.removeAt(idx);
+                                      _godImage = _darshanGallery.isNotEmpty ? _darshanGallery.first['file'] as File : null;
+                                    }),
+                                    child: Container(
+                                      padding: const EdgeInsets.all(4),
+                                      decoration: const BoxDecoration(color: Colors.red, shape: BoxShape.circle),
+                                      child: const Icon(Icons.close_rounded, color: Colors.white, size: 12),
+                                    ),
+                                  ),
+                                ),
+                                Positioned(
+                                  bottom: 5,
+                                  left: 5,
+                                  right: 5,
+                                  child: GestureDetector(
+                                    onTap: () {
+                                      CustomDarshanVideoPreviewDialog.show(
+                                        context,
+                                        localImageFile: file,
+                                        status: vStatus.isNotEmpty ? vStatus : 'generating',
+                                        videoUrl: (item['videoUrl'] ?? '').toString(),
+                                        slotNumber: idx + 1,
+                                      );
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
+                                      decoration: BoxDecoration(
+                                        color: vStatus == 'ready'
+                                            ? const Color(0xFF16A34A)
+                                            : const Color(0xFFF59E0B),
+                                        borderRadius: BorderRadius.circular(7),
+                                      ),
+                                      child: Text(
+                                        vStatus == 'ready' ? '▶ Live Video' : '⏳ Live Video...',
+                                        textAlign: TextAlign.center,
+                                        style: GoogleFonts.outfit(fontSize: 9, fontWeight: FontWeight.w700, color: Colors.white),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            );
+                          }
+                          return GestureDetector(
+                            onTap: _showMultiImageSourcePopup,
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: const Color(0xFFE5D7C4)),
+                              ),
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Icon(Icons.upload_rounded, color: Color(0xFFFF9933), size: 20),
+                                  const SizedBox(height: 4),
+                                  Text('Photo #${idx + 1}', style: GoogleFonts.outfit(fontSize: 10.5, fontWeight: FontWeight.w600, color: const Color(0xFF8C6239))),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
                       ),
                       const SizedBox(height: 16),
 
@@ -1055,11 +1553,163 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
                       ),
                       const SizedBox(height: 16),
 
-                      // 3c. Chant Audio Box (Auto-Generated or Custom MP3/WAV)
-                      _sectionLabel('Chant Audio (Auto or Upload)'),
-                      const SizedBox(height: 8),
+                      // 3c. Multiple Chant Voices (Browse Phone OR YouTube URL + Word Trimmer!)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          _sectionLabel('Multiple Chant Voices (${_customVoices.length})'),
+                          GestureDetector(
+                            onTap: () => _openAudioSourcePopup(isBackgroundSong: false),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFF7700),
+                                borderRadius: BorderRadius.circular(18),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.mic_rounded, color: Colors.white, size: 13),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '+ Upload Voice',
+                                    style: GoogleFonts.outfit(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      if (_customVoices.isNotEmpty) ...[
+                        ...List.generate(_customVoices.length, (idx) {
+                          final v = _customVoices[idx];
+                          final key = 'v:$idx';
+                          final isPlaying = _playingListKey == key;
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: const Color(0xFFFDE68A)),
+                            ),
+                            child: Row(
+                              children: [
+                                GestureDetector(
+                                  onTap: () => _toggleListAudioPreview(key, (v['previewUrl'] ?? '').toString()),
+                                  child: CircleAvatar(
+                                    radius: 15,
+                                    backgroundColor: isPlaying ? const Color(0xFFFF7700) : const Color(0xFFFFF3E0),
+                                    child: Icon(
+                                      isPlaying ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                                      size: 17,
+                                      color: isPlaying ? Colors.white : const Color(0xFFD97706),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    (v['name'] ?? 'Chant Voice').toString(),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.outfit(fontSize: 13, fontWeight: FontWeight.w600, color: const Color(0xFF2E2A36)),
+                                  ),
+                                ),
+                                IconButton(
+                                  onPressed: () => setState(() => _customVoices.removeAt(idx)),
+                                  icon: const Icon(Icons.close_rounded, color: Colors.red, size: 18),
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(),
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                        const SizedBox(height: 8),
+                      ],
                       _buildAudioBox(),
                       const SizedBox(height: 16),
+
+                      // 3d. Multiple Background Instrumental Songs (Browse Phone OR YouTube URL + Cut + Remove Vocals!)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          _sectionLabel('Background Songs (${_customBgSongs.length})'),
+                          GestureDetector(
+                            onTap: () => _openAudioSourcePopup(isBackgroundSong: true),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFF7700),
+                                borderRadius: BorderRadius.circular(18),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.music_note_rounded, color: Colors.white, size: 13),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '+ Add Song',
+                                    style: GoogleFonts.outfit(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      if (_customBgSongs.isNotEmpty) ...[
+                        ...List.generate(_customBgSongs.length, (idx) {
+                          final s = _customBgSongs[idx];
+                          final key = 'bg:$idx';
+                          final isPlaying = _playingListKey == key;
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: const Color(0xFFFDE68A)),
+                            ),
+                            child: Row(
+                              children: [
+                                GestureDetector(
+                                  onTap: () => _toggleListAudioPreview(key, (s['previewUrl'] ?? '').toString()),
+                                  child: CircleAvatar(
+                                    radius: 15,
+                                    backgroundColor: isPlaying ? const Color(0xFFFF7700) : const Color(0xFFFFF3E0),
+                                    child: Icon(
+                                      isPlaying ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                                      size: 17,
+                                      color: isPlaying ? Colors.white : const Color(0xFFD97706),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    (s['name'] ?? 'Instrumental').toString(),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.outfit(fontSize: 13, fontWeight: FontWeight.w600, color: const Color(0xFF2E2A36)),
+                                  ),
+                                ),
+                                IconButton(
+                                  onPressed: () => setState(() => _customBgSongs.removeAt(idx)),
+                                  icon: const Icon(Icons.close_rounded, color: Colors.red, size: 18),
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(),
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                        const SizedBox(height: 8),
+                      ],
 
                       // 3c. Voice & Background Dhun Toggles
                       Container(
@@ -1207,14 +1857,126 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
                       ),
                       const SizedBox(height: 16),
 
-                      // 6. Jap effect dropdown
-                      _sectionLabel('Select Jap', isRequired: true),
+                      // 6. Select Jap Reveal Effect (Inline 2 Cards matching Admin Panel!)
+                      _sectionLabel('Select Jap Reveal Effect', isRequired: true),
                       const SizedBox(height: 8),
-                      _buildDropdownTile(
-                        hint: 'Select Jap',
-                        value: _selectedJapEffectLabel,
-                        icon: Icons.movie_filter_rounded,
-                        onTap: _showJapEffectSheet,
+                      Row(
+                        children: [
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: () => setState(() => _selectedParticleEffect = 'cinematic'),
+                              child: Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: _selectedParticleEffect == 'cinematic' ? const Color(0xFFFFF8EC) : Colors.white,
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: _selectedParticleEffect == 'cinematic' ? const Color(0xFFFF7700) : const Color(0xFFEFE6DB),
+                                    width: _selectedParticleEffect == 'cinematic' ? 1.8 : 1.0,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        const Text('🕉️', style: TextStyle(fontSize: 22)),
+                                        if (_selectedParticleEffect == 'cinematic')
+                                          const Icon(Icons.check_circle_rounded, color: Color(0xFFFF7700), size: 18),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text('Divine Reveal', style: GoogleFonts.outfit(fontSize: 13, fontWeight: FontWeight.w700, color: const Color(0xFF2E2A36))),
+                                    Text('Golden glow & flying mantra', style: GoogleFonts.outfit(fontSize: 10.5, color: const Color(0xFF7B6B5A))),
+                                    const SizedBox(height: 8),
+                                    GestureDetector(
+                                      onTap: () => _openEffectPreview('cinematic'),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFFFF3E0),
+                                          borderRadius: BorderRadius.circular(8),
+                                          border: Border.all(color: const Color(0xFFFDE68A)),
+                                        ),
+                                        child: Text('👁 Preview', style: GoogleFonts.outfit(fontSize: 10.5, fontWeight: FontWeight.w700, color: const Color(0xFFD97706))),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: () => setState(() => _selectedParticleEffect = 'dhup'),
+                              child: Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: _selectedParticleEffect == 'dhup' ? const Color(0xFFFFF8EC) : Colors.white,
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: _selectedParticleEffect == 'dhup' ? const Color(0xFFFF7700) : const Color(0xFFEFE6DB),
+                                    width: _selectedParticleEffect == 'dhup' ? 1.8 : 1.0,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        const Text('🪔', style: TextStyle(fontSize: 22)),
+                                        if (_selectedParticleEffect == 'dhup')
+                                          const Icon(Icons.check_circle_rounded, color: Color(0xFFFF7700), size: 18),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text('Dhoop Smoke', style: GoogleFonts.outfit(fontSize: 13, fontWeight: FontWeight.w700, color: const Color(0xFF2E2A36))),
+                                    Text('Sacred temple incense smoke', style: GoogleFonts.outfit(fontSize: 10.5, color: const Color(0xFF7B6B5A))),
+                                    const SizedBox(height: 8),
+                                    GestureDetector(
+                                      onTap: () => _openEffectPreview('dhup'),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFFFF3E0),
+                                          borderRadius: BorderRadius.circular(8),
+                                          border: Border.all(color: const Color(0xFFFDE68A)),
+                                        ),
+                                        child: Text('👁 Preview', style: GoogleFonts.outfit(fontSize: 10.5, fontWeight: FontWeight.w700, color: const Color(0xFFD97706))),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+
+                      // 7. Description (Optional)
+                      _sectionLabel('Description (Optional)'),
+                      const SizedBox(height: 8),
+                      Container(
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: const Color(0xFFEFE6DB)),
+                        ),
+                        child: TextField(
+                          controller: _descriptionController,
+                          maxLines: 3,
+                          style: GoogleFonts.outfit(fontSize: 13.5, color: const Color(0xFF2E2A36)),
+                          decoration: InputDecoration(
+                            hintText: 'Describe the significance, chanting instructions, or benefits...',
+                            hintStyle: GoogleFonts.outfit(fontSize: 12.5, color: const Color(0xFF2E2A36).withValues(alpha: 0.35)),
+                            border: InputBorder.none,
+                            contentPadding: const EdgeInsets.all(14),
+                          ),
+                        ),
                       ),
 
                       const SizedBox(height: 32),
@@ -1832,6 +2594,15 @@ class _UploadGodPhotoScreenState extends State<UploadGodPhotoScreen> {
 class CustomJapDetails {
   final String coverImagePath;
   final String godImagePath;
+  final List<String> darshanLocalPaths;
+  final List<String> existingDarshanKeys;
+  final List<Map<String, dynamic>> existingDarshanVideos;
+  final List<String> voiceLocalPaths;
+  final List<String> voiceLocalNames;
+  final List<Map<String, dynamic>> voiceRemoteOptions;
+  final List<String> bgSongLocalPaths;
+  final List<String> bgSongLocalNames;
+  final List<Map<String, dynamic>> bgSongRemoteOptions;
   final String name;
   final String displayName;
   final String mantraText;
@@ -1848,6 +2619,15 @@ class CustomJapDetails {
   CustomJapDetails({
     required this.coverImagePath,
     required this.godImagePath,
+    this.darshanLocalPaths = const [],
+    this.existingDarshanKeys = const [],
+    this.existingDarshanVideos = const [],
+    this.voiceLocalPaths = const [],
+    this.voiceLocalNames = const [],
+    this.voiceRemoteOptions = const [],
+    this.bgSongLocalPaths = const [],
+    this.bgSongLocalNames = const [],
+    this.bgSongRemoteOptions = const [],
     required this.name,
     this.displayName = '',
     this.mantraText = '',

@@ -250,26 +250,76 @@ class RamPathCalculator {
     return revealNodes.sublist(0, japCount);
   }
 
+  /// Computes a lush, proportionally scaled normalized reveal radius for any [target] count.
+  /// - target = 108 -> ~0.058 (clearly visible, ~1.65x bigger than old 0.035 specks)
+  /// - target = 70  -> ~0.074
+  /// - target = 20  -> ~0.155 (big lush patches that unveil the full portrait in 20 taps)
+  /// - target = 11  -> ~0.215
+  static double computeScaledRadiusForTarget(int target) {
+    final int safeTarget = math.max(1, target);
+    final double effectiveN = math.min(safeTarget, targetJapCount).toDouble();
+    final double scale = math.pow(targetJapCount / effectiveN, 0.58).clamp(1.0, 5.5).toDouble();
+    return (0.058 * scale).clamp(0.055, 0.34);
+  }
+
+  /// Generates a randomized, evenly-distributed reveal sequence sized specifically
+  /// for [target] chants so every chant reveals a proportionally sized area and
+  /// 100% of the portrait is unveiled smoothly by the final chant (20, 70, 108, etc.).
+  static List<RevealNode> buildRandomRevealSequence({
+    required int target,
+    math.Random? rng,
+  }) {
+    final random = rng ?? math.Random();
+    final int safeTarget = math.max(1, target);
+    final int count = math.min(safeTarget, targetJapCount);
+    final double radiusNorm = computeScaledRadiusForTarget(safeTarget);
+
+    // Build stratified jittered grid covering the full portrait (u: 0.08..0.92, v: 0.06..0.92)
+    // Aspect ratio ~ 9:16 (height ~ 1.65x width)
+    final int cols = math.max(2, math.sqrt(count / 1.55).round());
+    final int rows = math.max(2, (count / cols).ceil());
+
+    final List<Offset> points = [];
+    for (int r = 0; r < rows; r++) {
+      for (int c = 0; c < cols; c++) {
+        final double baseU = 0.08 + ((c + 0.5) / cols) * 0.84;
+        final double baseV = 0.06 + ((r + 0.5) / rows) * 0.86;
+        final double jitterU = (random.nextDouble() - 0.5) * (0.48 / cols);
+        final double jitterV = (random.nextDouble() - 0.5) * (0.48 / rows);
+        points.add(Offset(
+          (baseU + jitterU).clamp(0.06, 0.94),
+          (baseV + jitterV).clamp(0.05, 0.94),
+        ));
+      }
+    }
+
+    points.shuffle(random);
+    final selected = points.take(count).toList();
+
+    return List.generate(selected.length, (i) {
+      // Subtle organic size variation (+/- 10%) so patches look natural & divine
+      final double jitterScale = 0.92 + (random.nextDouble() * 0.18);
+      return RevealNode(
+        step: i,
+        u: selected[i].dx,
+        v: selected[i].dy,
+        radiusNorm: radiusNorm * jitterScale,
+        label: 'Divine Reveal ${i + 1}',
+      );
+    });
+  }
+
   /// Returns the newly revealed node on [japStep] (0..target-1).
-  /// - When [target] == 108: keeps the exact original 108-step radius (0.035).
-  /// - When [target] < 108 (e.g. 10, 21, 51): dynamically scales up the reveal
-  ///   radius so each chant reveals a proportionally larger area and the whole
-  ///   portrait opens smoothly by the final chant.
   static RevealNode getNodeForStep(int japStep, {int target = targetJapCount}) {
     final int safeTarget = math.max(1, target);
-    if (safeTarget == targetJapCount) {
-      final idx = japStep.clamp(0, targetJapCount - 1);
-      return revealNodes[idx];
-    }
     final idx = (japStep * targetJapCount ~/ safeTarget).clamp(0, targetJapCount - 1);
     final node = revealNodes[idx];
-    if (safeTarget > targetJapCount) return node;
-    final double scale = math.pow(targetJapCount / safeTarget, 0.68).clamp(1.0, 9.0).toDouble();
+    final double scaledRadius = computeScaledRadiusForTarget(safeTarget);
     return RevealNode(
       step: node.step,
       u: node.u,
       v: node.v,
-      radiusNorm: node.radiusNorm * scale,
+      radiusNorm: scaledRadius,
       label: node.label,
     );
   }

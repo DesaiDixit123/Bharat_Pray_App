@@ -308,9 +308,10 @@ class JapBackgroundSong {
   }
 }
 
-/// User's chosen setup from the Pre-Chant Popup (Image + Voice/Effect + Background Instrumental Song).
+/// User's chosen setup from the Pre-Chant Popup (Image + Reveal Effect + Voice/Effect + Background Instrumental Song).
 class JapPreChantSelection {
   final String? selectedImageUrl;
+  final String revealEffectId; // 'cinematic' | 'dhup'
   final String voiceEffectId; // 'temple_echo' | 'deep_meditative' | 'natural' | 'soft_calm'
   final String? selectedVoiceAudioUrl; // Exact audioUrl from entry.voiceOptions (WhatsApp / YouTube / TTS)
   final String? backgroundSongUrl; // null or '' means Off
@@ -318,6 +319,7 @@ class JapPreChantSelection {
 
   const JapPreChantSelection({
     this.selectedImageUrl,
+    this.revealEffectId = 'cinematic',
     this.voiceEffectId = 'deep_meditative',
     this.selectedVoiceAudioUrl,
     this.backgroundSongUrl,

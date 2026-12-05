@@ -684,6 +684,96 @@ class ApiService {
     return _processResponse(response)['Data'] ?? {};
   }
 
+  // POST /user/jap/youtube-audio-fetch
+  static Future<Map<String, dynamic>> japYoutubeAudioFetch(
+    String token, {
+    required String youtubeUrl,
+  }) async {
+    final uri = Uri.parse('$baseUrl/user/jap/youtube-audio-fetch');
+    final response = await http
+        .post(
+          uri,
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $token',
+          },
+          body: jsonEncode({'youtubeUrl': youtubeUrl.trim()}),
+        )
+        .timeout(const Duration(seconds: 120));
+    final res = _processResponse(response);
+    return res['Data'] is Map ? Map<String, dynamic>.from(res['Data']) : {};
+  }
+
+  // POST /user/jap/youtube-audio-trim
+  static Future<Map<String, dynamic>> japYoutubeAudioTrim(
+    String token, {
+    required String sourceKey,
+    required double startSec,
+    required double endSec,
+    bool removeVocals = false,
+    String name = '',
+  }) async {
+    final uri = Uri.parse('$baseUrl/user/jap/youtube-audio-trim');
+    final response = await http
+        .post(
+          uri,
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $token',
+          },
+          body: jsonEncode({
+            'sourceKey': sourceKey,
+            'startSec': startSec,
+            'endSec': endSec,
+            'removeVocals': removeVocals,
+            'name': name,
+          }),
+        )
+        .timeout(const Duration(seconds: 90));
+    final res = _processResponse(response);
+    return res['Data'] is Map ? Map<String, dynamic>.from(res['Data']) : {};
+  }
+
+  // POST /user/jap/upload-darshan-image (uploads 1 photo & immediately starts Gemini AI Live Darshan video in background!)
+  static Future<Map<String, dynamic>> uploadCustomDarshanImage(
+    String token, {
+    required File imageFile,
+    String deityName = '',
+  }) async {
+    final uri = Uri.parse('$baseUrl/user/jap/upload-darshan-image');
+    final request = http.MultipartRequest('POST', uri);
+    request.headers['Authorization'] = 'Bearer $token';
+    request.fields['collectionType'] = 'admin';
+    if (deityName.trim().isNotEmpty) {
+      request.fields['deityName'] = deityName.trim();
+    }
+    request.files.add(await http.MultipartFile.fromPath('image', imageFile.path));
+    final streamed = await request.send().timeout(const Duration(seconds: 45));
+    final response = await http.Response.fromStream(streamed);
+    final res = _processResponse(response);
+    return res['Data'] is Map ? Map<String, dynamic>.from(res['Data']) : {};
+  }
+
+  // POST /user/jap/darshan-video-status
+  static Future<Map<String, dynamic>> getCustomDarshanVideoStatus(
+    String token, {
+    required List<String> imageKeys,
+  }) async {
+    final uri = Uri.parse('$baseUrl/user/jap/darshan-video-status');
+    final response = await http
+        .post(
+          uri,
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $token',
+          },
+          body: jsonEncode({'imageKeys': imageKeys}),
+        )
+        .timeout(const Duration(seconds: 20));
+    final res = _processResponse(response);
+    return res['Data'] is Map ? Map<String, dynamic>.from(res['Data']) : {};
+  }
+
   // POST /user/jap/create-custom
   static Future<Map<String, dynamic>> createCustomJap(
     String token, {
@@ -691,7 +781,16 @@ class ApiService {
     String? displayName,
     required File coverImageFile,
     required File godImageFile,
+    List<File> darshanImageFiles = const [],
+    List<String> existingDarshanImages = const [],
+    List<Map<String, dynamic>> existingDarshanImageVideos = const [],
     File? audioFile,
+    List<File> voiceOptionFiles = const [],
+    List<Map<String, dynamic>> voiceOptionMeta = const [],
+    List<Map<String, dynamic>> existingVoiceOptions = const [],
+    List<File> backgroundSongFiles = const [],
+    List<String> backgroundSongNames = const [],
+    List<Map<String, dynamic>> existingBackgroundSongs = const [],
     int targetCount = 108,
     String? particleShape,
     String? revealEffect,
@@ -732,6 +831,24 @@ class ApiService {
       if (voiceText != null && voiceText.isNotEmpty) {
         request.fields['voiceText'] = voiceText;
       }
+      if (existingDarshanImages.isNotEmpty) {
+        request.fields['existingDarshanImages'] = jsonEncode(existingDarshanImages);
+      }
+      if (existingDarshanImageVideos.isNotEmpty) {
+        request.fields['existingDarshanImageVideos'] = jsonEncode(existingDarshanImageVideos);
+      }
+      if (existingVoiceOptions.isNotEmpty) {
+        request.fields['existingVoiceOptions'] = jsonEncode(existingVoiceOptions);
+      }
+      if (voiceOptionMeta.isNotEmpty) {
+        request.fields['voiceOptionMeta'] = jsonEncode(voiceOptionMeta);
+      }
+      if (existingBackgroundSongs.isNotEmpty) {
+        request.fields['existingBackgroundSongs'] = jsonEncode(existingBackgroundSongs);
+      }
+      if (backgroundSongNames.isNotEmpty) {
+        request.fields['backgroundSongNames'] = jsonEncode(backgroundSongNames);
+      }
 
       // Cover image
       if (coverImageFile.existsSync()) {
@@ -743,13 +860,34 @@ class ApiService {
         request.files.add(await http.MultipartFile.fromPath('godImage', godImageFile.path));
       }
 
+      // Multiple Darshan Images (up to 6)
+      for (final f in darshanImageFiles.take(6)) {
+        if (f.existsSync()) {
+          request.files.add(await http.MultipartFile.fromPath('darshanImages', f.path));
+        }
+      }
+
       // Audio file
       if (audioFile != null && audioFile.existsSync()) {
         request.files.add(await http.MultipartFile.fromPath('audio', audioFile.path));
       }
 
+      // Multiple Chant Voices
+      for (final f in voiceOptionFiles.take(10)) {
+        if (f.existsSync()) {
+          request.files.add(await http.MultipartFile.fromPath('voiceOptionFiles', f.path));
+        }
+      }
+
+      // Multiple Background Songs
+      for (final f in backgroundSongFiles.take(10)) {
+        if (f.existsSync()) {
+          request.files.add(await http.MultipartFile.fromPath('backgroundSongs', f.path));
+        }
+      }
+
       _logApiCall('POST (Multipart)', uri, headers: request.headers);
-      final streamedResponse = await request.send().timeout(const Duration(seconds: 45));
+      final streamedResponse = await request.send().timeout(const Duration(seconds: 60));
       final response = await http.Response.fromStream(streamedResponse);
       _logApiResponse('POST (Multipart)', uri, response);
       final res = _processResponse(response);

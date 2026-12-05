@@ -172,11 +172,10 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
     return widget.entry.backgroundMusic;
   }
 
-  late final List<RevealNode> _randomRevealOrder = () {
-    final list = List<RevealNode>.from(RamPathCalculator.revealNodes);
-    list.shuffle(math.Random());
-    return list;
-  }();
+  late final List<RevealNode> _randomRevealOrder =
+      RamPathCalculator.buildRandomRevealSequence(
+        target: widget.entry.targetCount > 0 ? widget.entry.targetCount : 108,
+      );
 
   /// Returns the local asset path for the live darshan video of this deity.
   /// Returns null if no local video is available (e.g. custom jap or deity not yet produced).
@@ -286,10 +285,13 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
 
     // Load previously revealed nodes if resuming existing session
     if (_isCompleted) {
-      _revealedNodes = RamPathCalculator.revealNodes;
-      _newestNode = _revealedNodes.last;
+      _revealedNodes = List<RevealNode>.from(_randomRevealOrder);
+      _newestNode = _revealedNodes.isNotEmpty ? _revealedNodes.last : null;
     } else if (_count > 0) {
-      _revealedNodes = RamPathCalculator.getRevealedNodesForCount(_count, target: _target);
+      final int initialCount = (_target > _randomRevealOrder.length)
+          ? (_count * _randomRevealOrder.length / _target).ceil().clamp(0, _randomRevealOrder.length)
+          : _count.clamp(0, _randomRevealOrder.length);
+      _revealedNodes = _randomRevealOrder.sublist(0, initialCount);
       _newestNode = _revealedNodes.isNotEmpty ? _revealedNodes.last : null;
     } else {
       _revealedNodes = [];
@@ -540,9 +542,12 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
       );
     }
 
-    // 1. Advance Jap Count immediately on each tap & pick a RANDOM reveal node!
+    // 1. Advance Jap Count immediately on each tap & pick a RANDOM target-scaled reveal node!
     final nextCount = math.min(_target, _count + 1);
-    final newlyNode = _randomRevealOrder[_count % _randomRevealOrder.length];
+    final int nodeIdx = (_target > _randomRevealOrder.length)
+        ? ((_count * _randomRevealOrder.length) ~/ _target).clamp(0, _randomRevealOrder.length - 1)
+        : (_count % _randomRevealOrder.length);
+    final newlyNode = _randomRevealOrder[nodeIdx];
 
     // 2. Compute exact target coordinate on the full-screen portrait
     final Size screenSize = MediaQuery.of(context).size;

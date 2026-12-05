@@ -317,28 +317,16 @@ class _DhupJapScreenState extends State<DhupJapScreen>
     final math.Random rng = math.Random(seed);
 
     // 108 master anchor nodes from RamPathCalculator:
-    // 0..95: Non-face anchors (halo, lotus, robes, jewels, arms, background)
-    // 96..107: Climax face anchors (revealed gracefully at the conclusion)
-    final nonFaceIndices = List.generate(96, (i) => i)..shuffle(rng);
-    final faceIndices = List.generate(12, (i) => 96 + i)..shuffle(rng);
-    final allShuffled = [...nonFaceIndices, ...faceIndices];
-
-    final double baseScale = (_target < 108)
-        ? math.pow(108.0 / _target, 0.68).clamp(1.0, 9.0).toDouble()
-        : 1.0;
+    final randomNodes = RamPathCalculator.buildRandomRevealSequence(
+      target: _target,
+      rng: rng,
+    );
 
     _allTargetNodes = List.generate(_target, (step) {
-      final int anchorIdx = (_target == 108)
-          ? allShuffled[step]
-          : allShuffled[(step * 108 ~/ _target).clamp(0, 107)];
-      final anchor = RamPathCalculator.revealNodes[anchorIdx];
-
-      // Subtle random spatial jitter across the entire sacred deity portrait
-      final double uJitter = (rng.nextDouble() - 0.5) * 0.035;
-      final double vJitter = (rng.nextDouble() - 0.5) * 0.035;
-      // Naturally distribute across the full portrait from halo/crown peak (0.04) down to lotus feet (0.94)
-      final double u = (anchor.u + uJitter).clamp(0.04, 0.96);
-      final double v = (anchor.v + vJitter).clamp(0.04, 0.94);
+      final int idx = (_target > randomNodes.length)
+          ? ((step * randomNodes.length) ~/ _target).clamp(0, randomNodes.length - 1)
+          : step.clamp(0, randomNodes.length - 1);
+      final anchor = randomNodes[idx];
 
       // Bespoke random cloud shape parameters (random lobes, aspect, rotation, scale)
       final int nodeSeed = rng.nextInt(1000000000);
@@ -350,9 +338,9 @@ class _DhupJapScreenState extends State<DhupJapScreen>
 
       return DhupRevealNode(
         step: step,
-        u: u,
-        v: v,
-        radiusNorm: anchor.radiusNorm * baseScale,
+        u: anchor.u,
+        v: anchor.v,
+        radiusNorm: anchor.radiusNorm,
         seed: nodeSeed,
         numLobes: numLobes,
         rotation: rotation,
