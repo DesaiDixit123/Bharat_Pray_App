@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import '../../models/tts_voice_model.dart';
 import '../../services/jap_voice_service.dart';
 import '../../services/tts_service.dart';
@@ -62,6 +65,7 @@ class _GranthVoiceSelectorSheetState extends State<GranthVoiceSelectorSheet> {
   final JapVoiceService _japVoiceService = JapVoiceService();
   String _japVoiceId = JapVoiceService.defaultVoiceId;
   String? _japPreviewVoiceId;
+  String? _loadingPreviewVoiceId;
 
   bool get _isJapMode => widget.japMantraText != null;
 
@@ -215,6 +219,103 @@ class _GranthVoiceSelectorSheetState extends State<GranthVoiceSelectorSheet> {
     } catch (e) {
       debugPrint('[GranthVoiceSelectorSheet] Preview error: $e');
       if (mounted) setState(() => _japPreviewVoiceId = null);
+    }
+  }
+
+  String _sampleTextForVoice(TtsVoice voice) {
+    final lang = (voice.languageCategory.isNotEmpty
+            ? voice.languageCategory
+            : (voice.languages.isNotEmpty ? voice.languages.first : 'Gujarati'))
+        .toLowerCase();
+    if (lang.contains('gujarati') || voice.locale.startsWith('gu')) {
+      return 'જય શ્રી રામ. ભારત પ્રે માં તમારું હાર્દિક સ્વાગત છે.';
+    }
+    if (lang.contains('sanskrit') || voice.locale.startsWith('sa')) {
+      return 'ॐ नमो भगवते वासुदेवाय।';
+    }
+    if (lang.contains('hindi') || voice.locale.startsWith('hi')) {
+      return 'जय श्री राम। भारत प्रे में आपका हार्दिक स्वागत है।';
+    }
+    return 'Jai Shri Ram. Welcome to Bharat Pray devotional narration.';
+  }
+
+  String _languageParamForVoice(TtsVoice voice) {
+    if (voice.locale.startsWith('gu')) return 'Gujarati';
+    if (voice.locale.startsWith('hi')) return 'Hindi';
+    if (voice.locale.startsWith('sa')) return 'Sanskrit';
+    if (voice.locale.startsWith('en')) return 'English';
+    return voice.languageCategory.isNotEmpty ? voice.languageCategory : 'Gujarati';
+  }
+
+  Future<void> _previewGranthVoice(TtsVoice voice) async {
+    // 1. Toggle stop if already playing this voice
+    if (_activePlayingUrl == voice.id) {
+      await _ttsService.stopPreview();
+      return;
+    }
+
+    setState(() => _loadingPreviewVoiceId = voice.id);
+    try {
+      final dir = await getTemporaryDirectory();
+      final previewDir = Directory('${dir.path}/granth_voice_previews');
+      if (!previewDir.existsSync()) previewDir.createSync(recursive: true);
+
+      final safeId = voice.id.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+      final cachedFile = File('${previewDir.path}/preview_$safeId.mp3');
+
+      if (cachedFile.existsSync() && cachedFile.lengthSync() > 1024) {
+        if (!mounted) return;
+        setState(() => _loadingPreviewVoiceId = null);
+        await _ttsService.playPreviewSource(DeviceFileSource(cachedFile.path), voice.id);
+        return;
+      }
+
+      // Synthesize a live sample in this exact voice via /api/tts/synthesize
+      final url = await _ttsService.synthesizeScriptureAudio(
+        text: _sampleTextForVoice(voice),
+        language: _languageParamForVoice(voice),
+        voiceId: voice.id,
+        speakingRate: _preferences.speakingRate,
+        pitch: _preferences.pitch,
+        sectionType: 'other',
+      );
+
+      if (!mounted) return;
+      if (url != null && url.isNotEmpty) {
+        try {
+          final resp = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 12));
+          if (resp.statusCode == 200 && resp.bodyBytes.length > 1024) {
+            await cachedFile.writeAsBytes(resp.bodyBytes, flush: true);
+            if (!mounted) return;
+            setState(() => _loadingPreviewVoiceId = null);
+            await _ttsService.playPreviewSource(DeviceFileSource(cachedFile.path), voice.id);
+            return;
+          }
+        } catch (e) {
+          debugPrint('[GranthVoiceSelectorSheet] Download preview fallback to URL: $e');
+        }
+        if (!mounted) return;
+        setState(() => _loadingPreviewVoiceId = null);
+        await _ttsService.playPreviewSource(UrlSource(url), voice.id);
+        return;
+      }
+
+      // Fallback to static previewUrl if synthesis returned null
+      if (voice.previewUrl.isNotEmpty) {
+        setState(() => _loadingPreviewVoiceId = null);
+        await _ttsService.playPreview(voice.previewUrl);
+        return;
+      }
+
+      setState(() => _loadingPreviewVoiceId = null);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not play voice preview. Please try again.')),
+        );
+      }
+    } catch (e) {
+      debugPrint('[GranthVoiceSelectorSheet] Granth voice preview error: $e');
+      if (mounted) setState(() => _loadingPreviewVoiceId = null);
     }
   }
 
@@ -745,9 +846,11 @@ class _GranthVoiceSelectorSheetState extends State<GranthVoiceSelectorSheet> {
         final isPlaying = _activePlayingUrl != null &&
             (_isJapMode
                 ? (_japPreviewVoiceId == voice.id && _activePlayingUrl == voice.id)
-                : voice.previewUrl.isNotEmpty &&
-                    (_activePlayingUrl!.contains(voice.previewUrl) ||
-                        _activePlayingUrl!.contains(voice.id)));
+                : (_activePlayingUrl == voice.id ||
+                    (voice.previewUrl.isNotEmpty &&
+                        (_activePlayingUrl!.contains(voice.previewUrl) ||
+                            _activePlayingUrl!.contains(voice.id)))));
+        final isLoadingPreview = _loadingPreviewVoiceId == voice.id;
 
         return Container(
           margin: const EdgeInsets.only(bottom: 10),
@@ -873,36 +976,46 @@ class _GranthVoiceSelectorSheetState extends State<GranthVoiceSelectorSheet> {
                       ],
                     ),
                   ),
-                  if (_isJapMode || voice.previewUrl.isNotEmpty)
-                    IconButton(
-                      onPressed: () {
-                        HapticFeedback.lightImpact();
-                        if (_isJapMode) {
-                          _previewJapVoice(voice);
-                        } else {
-                          _ttsService.playPreview(voice.previewUrl);
-                        }
-                      },
-                      icon: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: isPlaying
-                              ? const Color(0xFFD97706)
-                              : const Color(0xFFFEF3C7),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          isPlaying
-                              ? Icons.stop_rounded
-                              : Icons.play_arrow_rounded,
-                          color: isPlaying
-                              ? Colors.white
-                              : const Color(0xFFD97706),
-                          size: 20,
-                        ),
+                  IconButton(
+                    onPressed: isLoadingPreview
+                        ? null
+                        : () {
+                            HapticFeedback.lightImpact();
+                            if (_isJapMode) {
+                              _previewJapVoice(voice);
+                            } else {
+                              _previewGranthVoice(voice);
+                            }
+                          },
+                    icon: Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: isPlaying
+                            ? const Color(0xFFD97706)
+                            : const Color(0xFFFEF3C7),
+                        shape: BoxShape.circle,
                       ),
-                      tooltip: isPlaying ? 'Stop Preview' : 'Play Preview',
+                      child: isLoadingPreview
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Color(0xFFD97706),
+                              ),
+                            )
+                          : Icon(
+                              isPlaying
+                                  ? Icons.stop_rounded
+                                  : Icons.play_arrow_rounded,
+                              color: isPlaying
+                                  ? Colors.white
+                                  : const Color(0xFFD97706),
+                              size: 20,
+                            ),
                     ),
+                    tooltip: isPlaying ? 'Stop Preview' : 'Play Preview',
+                  ),
                 ],
               ),
             ),

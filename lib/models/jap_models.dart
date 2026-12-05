@@ -293,6 +293,54 @@ class JapVoiceOption {
   }
 }
 
+class JapBackgroundSong {
+  final String name;
+  final String url;
+
+  const JapBackgroundSong({required this.name, required this.url});
+
+  factory JapBackgroundSong.fromJson(Map<String, dynamic> json) {
+    final rawUrl = (json['url'] ?? '').toString().trim();
+    return JapBackgroundSong(
+      name: (json['name'] ?? 'Instrumental').toString().trim(),
+      url: rawUrl.isNotEmpty ? ApiService.resolveImageUrl(rawUrl) : '',
+    );
+  }
+}
+
+/// User's chosen setup from the Pre-Chant Popup (Image + Voice/Effect + Background Instrumental Song).
+class JapPreChantSelection {
+  final String? selectedImageUrl;
+  final String voiceEffectId; // 'temple_echo' | 'deep_meditative' | 'natural' | 'soft_calm'
+  final String? selectedVoiceAudioUrl; // Exact audioUrl from entry.voiceOptions (WhatsApp / YouTube / TTS)
+  final String? backgroundSongUrl; // null or '' means Off
+  final String backgroundSongName;
+
+  const JapPreChantSelection({
+    this.selectedImageUrl,
+    this.voiceEffectId = 'deep_meditative',
+    this.selectedVoiceAudioUrl,
+    this.backgroundSongUrl,
+    this.backgroundSongName = 'Off',
+  });
+
+  double get playbackRate {
+    switch (voiceEffectId) {
+      case 'deep_meditative':
+        return 0.65;
+      case 'temple_echo':
+        return 0.72;
+      case 'soft_calm':
+        return 0.78;
+      case 'natural':
+      default:
+        return 0.88;
+    }
+  }
+
+  bool get hasEcho => voiceEffectId == 'temple_echo' || voiceEffectId == 'deep_meditative';
+}
+
 class JapConfig {
   final String id;
   final String name;
@@ -304,8 +352,11 @@ class JapConfig {
   final String? templeId;
   final String thumbnailUrl;
   final String darshanImageUrl;
+  final List<String> darshanImages;
+  final Map<String, String> darshanImageVideos;
   final String? localDarshanAsset;
   final String? backgroundMusic;
+  final List<JapBackgroundSong> backgroundSongs;
   final String shlokText;
   final String? shlokAudioUrl;
   final int targetCount;
@@ -332,8 +383,11 @@ class JapConfig {
     this.templeId,
     required this.thumbnailUrl,
     required this.darshanImageUrl,
+    this.darshanImages = const [],
+    this.darshanImageVideos = const {},
     this.localDarshanAsset,
     this.backgroundMusic,
+    this.backgroundSongs = const [],
     required this.shlokText,
     this.shlokAudioUrl,
     this.targetCount = 108,
@@ -474,6 +528,48 @@ class JapConfig {
         ? 'assets/images/jap/ram_special_cover.webp'
         : null;
 
+    final rawDarshanImages = json['darshanImages'];
+    final parsedDarshanImages = rawDarshanImages is List
+        ? rawDarshanImages
+            .map((e) => _sanitizeUrl(e?.toString() ?? ''))
+            .where((u) => u.isNotEmpty)
+            .take(6)
+            .toList()
+        : <String>[];
+    if (parsedDarshanImages.isEmpty && darshan.isNotEmpty) {
+      parsedDarshanImages.add(darshan);
+    }
+
+    final Map<String, String> parsedDarshanImageVideos = {};
+    final rawImageVideos = json['darshanImageVideos'];
+    if (rawImageVideos is List) {
+      for (final item in rawImageVideos) {
+        if (item is Map) {
+          final img = _sanitizeUrl(item['imageUrl']?.toString() ?? '');
+          final vid = _sanitizeUrl(item['videoUrl']?.toString() ?? '');
+          if (img.isNotEmpty && vid.isNotEmpty) {
+            parsedDarshanImageVideos[img] = vid;
+            final fileName = img.split('/').last.split('?').first.toLowerCase();
+            if (fileName.isNotEmpty) {
+              parsedDarshanImageVideos[fileName] = vid;
+            }
+          }
+        }
+      }
+    }
+
+    final rawBgSongs = json['backgroundSongs'];
+    final parsedBgSongs = rawBgSongs is List
+        ? rawBgSongs
+            .whereType<Map>()
+            .map((e) => JapBackgroundSong.fromJson(Map<String, dynamic>.from(e)))
+            .where((s) => s.url.isNotEmpty)
+            .toList()
+        : <JapBackgroundSong>[];
+    if (parsedBgSongs.isEmpty && rawMusic.isNotEmpty) {
+      parsedBgSongs.add(JapBackgroundSong(name: 'Temple Dhun', url: rawMusic));
+    }
+
     return JapConfig(
       id: json['_id'] ?? json['id'] ?? '',
       name: dispName,
@@ -484,9 +580,12 @@ class JapConfig {
       godCategoryId: json['godCategory'] is Map ? json['godCategory']['_id']?.toString() : json['godCategory']?.toString(),
       templeId: json['temple'] is Map ? json['temple']['_id']?.toString() : json['temple']?.toString(),
       thumbnailUrl: thumb,
-      darshanImageUrl: darshan,
+      darshanImageUrl: parsedDarshanImages.isNotEmpty ? parsedDarshanImages.first : darshan,
+      darshanImages: parsedDarshanImages,
+      darshanImageVideos: parsedDarshanImageVideos,
       localDarshanAsset: localDarshan,
       backgroundMusic: rawMusic.isNotEmpty ? rawMusic : null,
+      backgroundSongs: parsedBgSongs,
       shlokText: rawMantra,
       shlokAudioUrl: _sanitizeUrl(json['shlokAudio'] ?? json['shlokAudioUrl'] ?? ''),
       targetCount: (json['targetCount'] is num) ? (json['targetCount'] as num).toInt() : (json['target_count'] is num ? (json['target_count'] as num).toInt() : 108),
@@ -502,6 +601,24 @@ class JapConfig {
       displayOrder: (json['displayOrder'] is num) ? (json['displayOrder'] as num).toInt() : (json['display_order'] is num ? (json['display_order'] as num).toInt() : 0),
       voiceOptions: parsedVoiceOptions,
     );
+  }
+
+  /// Resolves the exact per-image Live Darshan MP4 URL for the image the user picked
+  /// in the Pre-Chant Setup popup, falling back to the Jap's default `darshanVideoUrl`.
+  String resolveDarshanVideoForImage(String? selectedImageUrl) {
+    if (selectedImageUrl != null &&
+        selectedImageUrl.trim().isNotEmpty &&
+        darshanImageVideos.isNotEmpty) {
+      final clean = selectedImageUrl.trim();
+      final exact = darshanImageVideos[clean];
+      if (exact != null && exact.isNotEmpty) return exact;
+      final fileName = clean.split('/').last.split('?').first.toLowerCase();
+      if (fileName.isNotEmpty) {
+        final byFile = darshanImageVideos[fileName];
+        if (byFile != null && byFile.isNotEmpty) return byFile;
+      }
+    }
+    return darshanVideoUrl;
   }
 }
 

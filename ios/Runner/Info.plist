@@ -62,6 +62,18 @@
 	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>Bharat Pray uses your camera to capture profile photos, mandal photos, and devotional reels.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Bharat Pray accesses your photo library so you can upload profile pictures, custom Jap deity images, and mandal photos.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Bharat Pray saves devotional images and festival cards to your photo library.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Bharat Pray uses your location to discover nearby temples, live darshans, and local utsav mandals.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Bharat Pray accesses contacts only when you choose to invite friends and family to your Yatra groups.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>BharatPray requires microphone access to record your voice for scripture shlokas and granths.</string>
 	<key>UILaunchStoryboardName</key>

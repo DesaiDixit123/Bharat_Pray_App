@@ -37,7 +37,13 @@ import 'pushp_varsha_jap_screen.dart';
 /// - Pure full-screen darshan on 108 Jap completion with zero remaining UI elements
 class CinematicJapScreen extends StatefulWidget {
   final JapConfig entry;
-  const CinematicJapScreen({super.key, required this.entry});
+  final JapPreChantSelection? preChantSelection;
+
+  const CinematicJapScreen({
+    super.key,
+    required this.entry,
+    this.preChantSelection,
+  });
 
   @override
   State<CinematicJapScreen> createState() => _CinematicJapScreenState();
@@ -154,7 +160,23 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
       ? widget.entry.mantraText
       : (widget.entry.shlokText.isNotEmpty ? widget.entry.shlokText : _theme.mantraText);
 
-  String get _effectiveImageAsset => japEffectiveImageAsset;
+  String get _effectiveImageAsset {
+    final chosen = widget.preChantSelection?.selectedImageUrl;
+    if (chosen != null && chosen.isNotEmpty) return chosen;
+    return japEffectiveImageAsset;
+  }
+
+  String? get _effectiveBackgroundSong {
+    final sel = widget.preChantSelection;
+    if (sel != null) return sel.backgroundSongUrl;
+    return widget.entry.backgroundMusic;
+  }
+
+  late final List<RevealNode> _randomRevealOrder = () {
+    final list = List<RevealNode>.from(RamPathCalculator.revealNodes);
+    list.shuffle(math.Random());
+    return list;
+  }();
 
   /// Returns the local asset path for the live darshan video of this deity.
   /// Returns null if no local video is available (e.g. custom jap or deity not yet produced).
@@ -241,6 +263,13 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
     // 2. Mixin voice & live darshan initialization
     prepareJapVoice();
     _loadFavAndSavedState();
+    // Match exact Live Darshan video to the image selected in Pre-Chant Setup Popup!
+    final matchedImageVideo = widget.entry.resolveDarshanVideoForImage(
+      widget.preChantSelection?.selectedImageUrl,
+    );
+    if (matchedImageVideo.isNotEmpty) {
+      japDarshanVideoUrl = matchedImageVideo;
+    }
     refreshJapDarshanVideo();
     // Immediately prefetch MongoDB GridFS video & pre-initialize controller on screen open
     // so ANY admin targetCount (5, 11, 35, 108, etc.) plays Live Darshan in 0ms on completion!
@@ -330,13 +359,19 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
           _selectedEffect = savedEffect;
         });
         if (_isSoundEnabled && _isMusicEnabled) {
-          _dhunService.playForDeity(
-            deityId: _theme.id,
-            deityName: _theme.fullName,
-            customTrack: widget.entry.backgroundMusic,
-            enabled: true,
-            volume: _musicVolume,
-          );
+          final selectedBg = _effectiveBackgroundSong;
+          final bool allowBg = widget.preChantSelection == null
+              ? true
+              : (selectedBg != null && selectedBg.isNotEmpty);
+          if (allowBg) {
+            _dhunService.playForDeity(
+              deityId: _theme.id,
+              deityName: _theme.fullName,
+              customTrack: selectedBg,
+              enabled: true,
+              volume: 0.12,
+            );
+          }
         }
       }
     } catch (_) {}
@@ -395,12 +430,38 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
 
       final player = _voicePlayers[_voicePlayerIndex];
       _voicePlayerIndex = (_voicePlayerIndex + 1) % _voicePoolSize;
-      player.setVolume(_voiceVolume);
+      final sel = widget.preChantSelection;
+      final String? chosenVoiceUrl = sel?.selectedVoiceAudioUrl;
+      final bool isCustomRecordedVoice = chosenVoiceUrl != null && chosenVoiceUrl.isNotEmpty;
+      final Source activeSource = isCustomRecordedVoice
+          ? (chosenVoiceUrl.startsWith('http')
+              ? UrlSource(chosenVoiceUrl)
+              : DeviceFileSource(chosenVoiceUrl))
+          : japChantSource;
+      final double rate = isCustomRecordedVoice ? 1.0 : (sel?.playbackRate ?? 0.68);
+      final bool useEcho = !isCustomRecordedVoice && (sel?.hasEcho ?? true);
+      final double vol = sel?.voiceEffectId == 'soft_calm' ? (_voiceVolume * 0.78) : _voiceVolume;
+
+      player.setVolume(vol);
+      player.setPlaybackRate(rate).catchError((_) {});
       player.stop().then((_) {
-        player.play(japChantSource).catchError((_) {});
+        player.play(activeSource).catchError((_) {});
       }).catchError((_) {
-        player.play(japChantSource).catchError((_) {});
+        player.play(activeSource).catchError((_) {});
       });
+
+      if (useEcho) {
+        final echoPlayer = _voicePlayers[_voicePlayerIndex];
+        _voicePlayerIndex = (_voicePlayerIndex + 1) % _voicePoolSize;
+        Future.delayed(const Duration(milliseconds: 220), () {
+          if (!mounted || _isCompleted) return;
+          echoPlayer.setVolume((vol * 0.28).clamp(0.05, 0.45));
+          echoPlayer.setPlaybackRate(rate).catchError((_) {});
+          echoPlayer.stop().then((_) {
+            echoPlayer.play(activeSource).catchError((_) {});
+          }).catchError((_) {});
+        });
+      }
     } catch (e) {
       debugPrint('[CinematicJapScreen] Voice error: $e');
     }
@@ -464,28 +525,31 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
   void _executeChantStep() {
     if (_isCompleted || _count >= _target) return;
 
-    if (_isSoundEnabled && _isMusicEnabled && !_dhunService.isPlaying) {
+    final bgSong = _effectiveBackgroundSong;
+    final bool bgMusicAllowed = widget.preChantSelection == null
+        ? _isMusicEnabled
+        : (bgSong != null && bgSong.isNotEmpty);
+
+    if (_isSoundEnabled && bgMusicAllowed && (!_dhunService.isPlaying || _dhunService.currentTrack != bgSong)) {
       _dhunService.playForDeity(
         deityId: _theme.id,
         deityName: _theme.fullName,
-        customTrack: widget.entry.backgroundMusic,
+        customTrack: bgSong,
         enabled: true,
-        volume: _musicVolume,
+        volume: 0.12,
       );
     }
 
-    // 1. Advance Jap Count immediately on each tap!
+    // 1. Advance Jap Count immediately on each tap & pick a RANDOM reveal node!
     final nextCount = math.min(_target, _count + 1);
-    final newlyNode = RamPathCalculator.getNodeForStep(_count, target: _target);
+    final newlyNode = _randomRevealOrder[_count % _randomRevealOrder.length];
 
-    // 2. Compute exact target coordinate on the aspect-ratio fitted portrait
+    // 2. Compute exact target coordinate on the full-screen portrait
     final Size screenSize = MediaQuery.of(context).size;
     final dstRect = RamPathCalculator.computeDstRect(screenSize);
-    final normTarget = RamPathCalculator.getTargetNormalizedPoint(_count, target: _target);
-    // Always fly directly to the exact random/dispersed reveal node position
     final targetPoint = Offset(
-      dstRect.left + (normTarget.dx * dstRect.width),
-      dstRect.top + (normTarget.dy * dstRect.height),
+      dstRect.left + (newlyNode.u * dstRect.width),
+      dstRect.top + (newlyNode.v * dstRect.height),
     );
 
     final startPoint = _malaCenterOffset ??
@@ -557,13 +621,19 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
 
     if (_isAutoChanting) {
       if (_isSoundEnabled && _isMusicEnabled) {
-        _dhunService.playForDeity(
-          deityId: _theme.id,
-          deityName: _theme.fullName,
-          customTrack: widget.entry.backgroundMusic,
-          enabled: true,
-          volume: _musicVolume,
-        );
+        final selectedBg = _effectiveBackgroundSong;
+        final bool allowBg = widget.preChantSelection == null
+            ? true
+            : (selectedBg != null && selectedBg.isNotEmpty);
+        if (allowBg) {
+          _dhunService.playForDeity(
+            deityId: _theme.id,
+            deityName: _theme.fullName,
+            customTrack: selectedBg,
+            enabled: true,
+            volume: 0.12,
+          );
+        }
       }
       _executeChantStep();
     } else {
@@ -1281,20 +1351,13 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
                   SafeArea(
                     child: Column(
                       children: [
-                        // 1. Top Bar (< Back, ♡ Favorite)
+                        // 1. Ultra-Clean Top Bar (ONLY < Back + Title — zero clutter icons!)
                         _buildTopBar(),
 
-                        buildJapVoiceButton(),
-
-                        // Vast open view keeping the entire middle and upper view clear for Lord Shri Ram's divine reveal
+                        // Vast open view keeping the entire middle and upper view clear for Full-Screen Deity Reveal
                         const Spacer(),
 
-                        // 2. High-legibility Devotional Counter directly above the mala ring
-                        _buildDevotionalCounter(),
-
-                        const SizedBox(height: 10),
-
-                        // 3. Devotional Controls: [Reset] (left) --- [Play Button encircled by Circular Mala] (center) --- [Sound] (right)
+                        // 2. Devotional Controls: [Reset] --- [(Count) Mala Circle] --- [Sound]
                         AnimatedBuilder(
                           animation: _pulseController,
                           builder: (context, _) {
@@ -1321,7 +1384,10 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
                             );
                           },
                         ),
-                        const SizedBox(height: 10),
+
+                        // 3. Bottom Action Icons Row (All icons moved cleanly to the bottom!)
+                        _buildBottomActionIconsRow(),
+                        const SizedBox(height: 8),
                       ],
                     ),
                   ),
@@ -1578,69 +1644,78 @@ class _CinematicJapScreenState extends State<CinematicJapScreen>
             ],
           ),
 
-          // Right Actions: [Dhup Mode] & [Effect Selector] & [Audio Settings] & [Favorite Heart]
-          Expanded(
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                // Saved / Bookmark Button
-                GestureDetector(
-                  onTap: _toggleSaveJap,
-                  child: Container(
-                    width: 40,
-                    height: 40,
-                    margin: const EdgeInsets.only(right: 8),
-                    decoration: BoxDecoration(
-                      color: _isSavedJap
-                          ? const Color(0xFFFF7700).withValues(alpha: 0.25)
-                          : Colors.black.withValues(alpha: 0.45),
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: _isSavedJap
-                            ? const Color(0xFFFFB300)
-                            : const Color(0xFFC8A882).withValues(alpha: 0.35),
-                        width: 1.0,
-                      ),
-                    ),
-                    child: Center(
-                      child: Icon(
-                        _isSavedJap ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
-                        color: _isSavedJap ? const Color(0xFFFFB300) : const Color(0xFFC8A882),
-                        size: 20,
-                      ),
-                    ),
-                  ),
-                ),
+          // Right spacer keeps title centered while all action icons live at the bottom
+          const Expanded(child: SizedBox.shrink()),
+        ],
+      ),
+    );
+  }
 
-                // Favorite Heart Button
-                GestureDetector(
-                  onTap: _toggleFavouriteJap,
-                  child: Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: _isFavouriteJap
-                          ? const Color(0xFFE53935).withValues(alpha: 0.25)
-                          : Colors.black.withValues(alpha: 0.45),
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: _isFavouriteJap
-                            ? const Color(0xFFFF5252)
-                            : const Color(0xFFC8A882).withValues(alpha: 0.35),
-                        width: 1.0,
-                      ),
-                    ),
-                    child: Center(
-                      child: Icon(
-                        _isFavouriteJap ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                        color: _isFavouriteJap ? const Color(0xFFFF5252) : const Color(0xFFC8A882),
-                        size: 20,
-                      ),
-                    ),
-                  ),
+  /// Bottom dock holding Voice, Saved (🔖), and Favourite (❤️) so the top stays 100% uncluttered.
+  Widget _buildBottomActionIconsRow() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          // Voice Selector Chip (moved from top to bottom)
+          buildJapVoiceButton(),
+          const SizedBox(width: 10),
+
+          // Saved Bookmark Button
+          GestureDetector(
+            onTap: _toggleSaveJap,
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: _isSavedJap
+                    ? const Color(0xFFFF7700).withValues(alpha: 0.25)
+                    : Colors.black.withValues(alpha: 0.55),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: _isSavedJap
+                      ? const Color(0xFFFFB300)
+                      : const Color(0xFFC8A882).withValues(alpha: 0.40),
+                  width: 1.0,
                 ),
-              ],
+              ),
+              child: Center(
+                child: Icon(
+                  _isSavedJap ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
+                  color: _isSavedJap ? const Color(0xFFFFB300) : const Color(0xFFC8A882),
+                  size: 19,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+
+          // Favorite Heart Button
+          GestureDetector(
+            onTap: _toggleFavouriteJap,
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: _isFavouriteJap
+                    ? const Color(0xFFE53935).withValues(alpha: 0.25)
+                    : Colors.black.withValues(alpha: 0.55),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: _isFavouriteJap
+                      ? const Color(0xFFFF5252)
+                      : const Color(0xFFC8A882).withValues(alpha: 0.40),
+                  width: 1.0,
+                ),
+              ),
+              child: Center(
+                child: Icon(
+                  _isFavouriteJap ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                  color: _isFavouriteJap ? const Color(0xFFFF5252) : const Color(0xFFC8A882),
+                  size: 19,
+                ),
+              ),
             ),
           ),
         ],

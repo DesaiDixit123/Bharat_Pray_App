@@ -312,45 +312,13 @@ class _JapCustomVoiceSelectorSheetState
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Row(
-                                      children: [
-                                        Flexible(
-                                          child: Text(
-                                            option.name,
-                                            style: GoogleFonts.outfit(
-                                              fontSize: 15.5,
-                                              fontWeight: FontWeight.w700,
-                                              color: const Color(0xFF3E1F07),
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: option.gender == 'Female'
-                                                ? const Color(0xFFFCE7F3)
-                                                : const Color(0xFFE0F2FE),
-                                            borderRadius:
-                                                BorderRadius.circular(6),
-                                          ),
-                                          child: Text(
-                                            option.gender == 'Female'
-                                                ? '♀ Female'
-                                                : '♂ Male',
-                                            style: GoogleFonts.outfit(
-                                              fontSize: 10,
-                                              fontWeight: FontWeight.w600,
-                                              color: option.gender == 'Female'
-                                                  ? const Color(0xFFBE185D)
-                                                  : const Color(0xFF0369A1),
-                                            ),
-                                          ),
-                                        ),
-                                      ],
+                                    Text(
+                                      option.name,
+                                      style: GoogleFonts.outfit(
+                                        fontSize: 15.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: const Color(0xFF3E1F07),
+                                      ),
                                     ),
                                     if (option.title.isNotEmpty) ...[
                                       const SizedBox(height: 4),

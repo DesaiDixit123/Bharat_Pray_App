@@ -11,15 +11,13 @@ import '../../widgets/jap/jap_voice_selection.dart';
 import '../../services/api_service.dart';
 import '../../services/jap_video_preloader.dart';
 import '../../services/jap_offline_repository.dart';
+import '../../services/saved_items_service.dart';
 import '../../widgets/cinematic_jap/ram_path_calculator.dart';
 import '../../widgets/dhup_jap/dhup_incense_reveal_painter.dart';
 import '../../widgets/dhup_jap/dhup_smoke_painter.dart';
 import '../../widgets/dhup_jap/dhup_temple_background.dart';
 import '../../widgets/dhup_jap/dhup_burner_widget.dart';
 import '../../widgets/dhup_jap/dhup_darshan_climax_view.dart';
-import 'jal_jap_screen.dart';
-import 'prakash_jap_screen.dart';
-import 'pushp_varsha_jap_screen.dart';
 
 /// Master Implementation — Dhup Chanting Effect Screen
 /// Inspired by the divine temple incense aesthetic (Section 2 & Mockup):
@@ -31,8 +29,9 @@ import 'pushp_varsha_jap_screen.dart';
 /// - Independent counter, state management, and persistence
 class DhupJapScreen extends StatefulWidget {
   final JapConfig entry;
+  final JapPreChantSelection? preChantSelection;
 
-  const DhupJapScreen({super.key, required this.entry});
+  const DhupJapScreen({super.key, required this.entry, this.preChantSelection});
 
   @override
   State<DhupJapScreen> createState() => _DhupJapScreenState();
@@ -72,8 +71,60 @@ class _DhupJapScreenState extends State<DhupJapScreen>
   // Audio Player
   late final AudioPlayer _audioPlayer;
   bool _isSoundEnabled = true;
+  bool _isFavouriteJap = false;
+  bool _isSavedJap = false;
 
   Timer? _syncDebounceTimer;
+
+  Future<void> _loadFavAndSavedState() async {
+    final japId = widget.entry.id;
+    final fav = await SavedItemsService.isJapFavourite(japId);
+    final saved = await SavedItemsService.isJapSaved(japId);
+    if (mounted) {
+      setState(() {
+        _isFavouriteJap = fav;
+        _isSavedJap = saved;
+      });
+    }
+  }
+
+  Map<String, dynamic> _japPayloadMap() => {
+        'id': widget.entry.id,
+        'title': widget.entry.fullName.isNotEmpty
+            ? widget.entry.fullName
+            : (widget.entry.displayName.isNotEmpty ? widget.entry.displayName : widget.entry.name),
+        'subtitle': japMantraText,
+        'image': widget.entry.thumbnailUrl.isNotEmpty
+            ? widget.entry.thumbnailUrl
+            : widget.entry.darshanImageUrl,
+        'targetCount': _target,
+      };
+
+  Future<void> _toggleFavouriteJap() async {
+    final nowFav = await SavedItemsService.toggleFavouriteJap(_japPayloadMap());
+    if (!mounted) return;
+    setState(() => _isFavouriteJap = nowFav);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(nowFav ? 'Added to Your Favourites ❤️' : 'Removed from Your Favourites'),
+        backgroundColor: const Color(0xFFFF7700),
+        duration: const Duration(seconds: 1),
+      ),
+    );
+  }
+
+  Future<void> _toggleSaveJap() async {
+    final nowSaved = await SavedItemsService.toggleSaveJap(_japPayloadMap());
+    if (!mounted) return;
+    setState(() => _isSavedJap = nowSaved);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(nowSaved ? 'Saved to Saved Library 🔖' : 'Removed from Saved Library'),
+        backgroundColor: const Color(0xFFFF7700),
+        duration: const Duration(seconds: 1),
+      ),
+    );
+  }
 
   String _getLocalDhupDarshanVideoAsset() {
     if (widget.entry.isCustom) return '';
@@ -114,6 +165,13 @@ class _DhupJapScreenState extends State<DhupJapScreen>
   void initState() {
     super.initState();
     prepareJapVoice();
+    _loadFavAndSavedState();
+    final matchedImageVideo = widget.entry.resolveDarshanVideoForImage(
+      widget.preChantSelection?.selectedImageUrl,
+    );
+    if (matchedImageVideo.isNotEmpty) {
+      japDarshanVideoUrl = matchedImageVideo;
+    }
     refreshJapDarshanVideo();
     if (japDarshanVideoUrl.isNotEmpty) {
       JapVideoPreloader.prefetch(japDarshanVideoUrl);
@@ -619,7 +677,9 @@ class _DhupJapScreenState extends State<DhupJapScreen>
                     shimmerProgress: _shimmerController.value,
                     isCompleted: _isCompleted,
                     completionGlowProgress: _completionController.value,
-                    imageAsset: japEffectiveImageAsset,
+                    imageAsset: (widget.preChantSelection?.selectedImageUrl?.isNotEmpty == true)
+                        ? widget.preChantSelection!.selectedImageUrl!
+                        : japEffectiveImageAsset,
                     revealProgress: _target > 0 ? (_count / _target).clamp(0.0, 1.0) : 0.0,
                   );
                 },
@@ -662,27 +722,23 @@ class _DhupJapScreenState extends State<DhupJapScreen>
               ),
             ),
 
-            // ── LAYER 5: Controls & Devotional Counter ────────────────────────
+            // ── LAYER 5: Controls & Bottom Action Icons ────────────────────────
             if (!_isCompleted)
               SafeArea(
                 child: Column(
                   children: [
-                    // Top Bar: [< Back] --- [राम] --- [♡ Favorite]
+                    // Ultra-Clean Top Bar: ONLY < Back + Title
                     _buildTopBar(),
-
-                    buildJapVoiceButton(),
 
                     const Spacer(),
 
-                    // Devotional Counter directly above Play Button (1 / 108, 2 / 108...)
-                    _buildDevotionalCounter(),
-
-                    const SizedBox(height: 8),
-
-                    // Controls: [Reset] --- [Glowing Play Button ▶] --- [Sound]
+                    // Controls: [Reset] --- [(Count) Circle] --- [Sound]
                     _buildChantingControls(),
 
-                    const SizedBox(height: 12),
+                    // Bottom Action Icons Row (Voice, Saved, Favourite)
+                    _buildBottomActionIconsRow(),
+
+                    const SizedBox(height: 8),
                   ],
                 ),
               ),
@@ -758,175 +814,73 @@ class _DhupJapScreenState extends State<DhupJapScreen>
             ),
           ),
 
-          // Right action buttons: [Jal Darshan 🌊] & [♡ Favorite]
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (!widget.entry.isCustom) ...[
-              // Jal Darshan Mode Switcher
-              GestureDetector(
-                onTap: () async {
-                  _persistProgress();
-                  final updated = await Navigator.push<int>(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => JalJapScreen(entry: widget.entry),
-                    ),
-                  );
-                  if (updated != null && mounted) {
-                    setState(() {
-                      _count = updated % _target;
-                      _completedMalas = updated ~/ _target;
-                      _isCompleted = _count >= _target;
-                      _initTargetNodes();
-                    });
-                  }
-                },
-                child: Container(
-                  width: 38,
-                  height: 38,
-                  margin: const EdgeInsets.only(right: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0A1C24),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: const Color(0xFF80DEEA),
-                      width: 1.2,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: const Color(0xFF00ACC1).withValues(alpha: 0.35),
-                        blurRadius: 8,
-                      ),
-                    ],
-                  ),
-                  child: const Center(
-                    child: Icon(
-                      Icons.water_drop_rounded,
-                      color: Color(0xFF80DEEA),
-                      size: 17,
-                    ),
-                  ),
+          // Right spacer keeps title centered while all icons sit cleanly at the bottom
+          const SizedBox(width: 40),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBottomActionIconsRow() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          buildJapVoiceButton(),
+          const SizedBox(width: 10),
+          GestureDetector(
+            onTap: _toggleSaveJap,
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: _isSavedJap
+                    ? const Color(0xFFFF7700).withValues(alpha: 0.25)
+                    : Colors.black.withValues(alpha: 0.55),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: _isSavedJap
+                      ? const Color(0xFFFFB300)
+                      : const Color(0xFFC8A882).withValues(alpha: 0.40),
+                  width: 1.0,
                 ),
               ),
-
-              // Dedicated Prakash Mandal Mode Switcher
-              GestureDetector(
-                onTap: () async {
-                  _persistProgress();
-                  final updated = await Navigator.push<int>(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => PrakashJapScreen(entry: widget.entry),
-                    ),
-                  );
-                  if (updated != null && mounted) {
-                    setState(() {
-                      _count = updated % _target;
-                      _completedMalas = updated ~/ _target;
-                      _isCompleted = _count >= _target;
-                      _initTargetNodes();
-                    });
-                  }
-                },
-                child: Container(
-                  width: 38,
-                  height: 38,
-                  margin: const EdgeInsets.only(right: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1E130B),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: const Color(0xFFFFD54F),
-                      width: 1.2,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: const Color(0xFFFF9900).withValues(alpha: 0.35),
-                        blurRadius: 8,
-                      ),
-                    ],
-                  ),
-                  child: const Center(
-                    child: Icon(
-                      Icons.auto_awesome_rounded,
-                      color: Color(0xFFFFD54F),
-                      size: 17,
-                    ),
-                  ),
+              child: Center(
+                child: Icon(
+                  _isSavedJap ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
+                  color: _isSavedJap ? const Color(0xFFFFB300) : const Color(0xFFC8A882),
+                  size: 19,
                 ),
               ),
-
-              // Dedicated Pushp Varsha Mode Switcher
-              GestureDetector(
-                onTap: () async {
-                  _persistProgress();
-                  final updated = await Navigator.push<int>(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => PushpVarshaJapScreen(entry: widget.entry),
-                    ),
-                  );
-                  if (updated != null && mounted) {
-                    setState(() {
-                      _count = updated % _target;
-                      _completedMalas = updated ~/ _target;
-                      _isCompleted = _count >= _target;
-                      _initTargetNodes();
-                    });
-                  }
-                },
-                child: Container(
-                  width: 38,
-                  height: 38,
-                  margin: const EdgeInsets.only(right: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF261217),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: const Color(0xFFFF80AB),
-                      width: 1.2,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: const Color(0xFFE91E63).withValues(alpha: 0.35),
-                        blurRadius: 8,
-                      ),
-                    ],
-                  ),
-                  child: const Center(
-                    child: Icon(
-                      Icons.spa_rounded,
-                      color: Color(0xFFFF80AB),
-                      size: 17,
-                    ),
-                  ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          GestureDetector(
+            onTap: _toggleFavouriteJap,
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: _isFavouriteJap
+                    ? const Color(0xFFE53935).withValues(alpha: 0.25)
+                    : Colors.black.withValues(alpha: 0.55),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: _isFavouriteJap
+                      ? const Color(0xFFFF5252)
+                      : const Color(0xFFC8A882).withValues(alpha: 0.40),
+                  width: 1.0,
                 ),
               ),
-
-              ],
-
-              // Favorite Heart Button
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.50),
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: const Color(0xFFC8A882).withValues(alpha: 0.35),
-                    width: 1.0,
-                  ),
-                ),
-                child: const Center(
-                  child: Icon(
-                    Icons.favorite_border_rounded,
-                    color: Color(0xFFC8A882),
-                    size: 20,
-                  ),
+              child: Center(
+                child: Icon(
+                  _isFavouriteJap ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                  color: _isFavouriteJap ? const Color(0xFFFF5252) : const Color(0xFFC8A882),
+                  size: 19,
                 ),
               ),
-            ],
+            ),
           ),
         ],
       ),
@@ -1050,11 +1004,29 @@ class _DhupJapScreenState extends State<DhupJapScreen>
                     width: 2.2,
                   ),
                 ),
-                child: const Center(
-                  child: Icon(
-                    Icons.play_arrow_rounded,
-                    color: Colors.white,
-                    size: 44,
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '$_count',
+                        style: GoogleFonts.outfit(
+                          fontSize: _count >= 100 ? 22 : 26,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                          height: 1.0,
+                        ),
+                      ),
+                      Text(
+                        '/ $_target',
+                        style: GoogleFonts.outfit(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white.withValues(alpha: 0.85),
+                          height: 1.1,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),

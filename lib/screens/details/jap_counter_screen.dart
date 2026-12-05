@@ -26,6 +26,7 @@ import 'dhup_jap_screen.dart';
 import 'jal_jap_screen.dart';
 import 'prakash_jap_screen.dart';
 import 'pushp_varsha_jap_screen.dart';
+import '../../widgets/jap/jap_pre_chant_setup_sheet.dart';
 export 'jap_detail_screen.dart';
 export 'cinematic_jap_screen.dart';
 export 'dhup_jap_screen.dart';
@@ -193,7 +194,10 @@ class _JapCounterScreenState extends State<JapCounterScreen> {
       // Background prefetch all deity videos from MongoDB GridFS into local phone cache
       // so tapping Live Darshan or completing 108/108 plays with ZERO buffering delay!
       JapVideoPreloader.prefetchAll(
-        remoteJaps.map((j) => j.darshanVideoUrl).where((u) => u.isNotEmpty),
+        remoteJaps.expand((j) => [
+          if (j.darshanVideoUrl.isNotEmpty) j.darshanVideoUrl,
+          ...j.darshanImageVideos.values.where((u) => u.isNotEmpty),
+        ]).toSet(),
       );
     } catch (e) {
       debugPrint('[JapCounterScreen] Error fetching remote japs: $e');
@@ -627,10 +631,20 @@ class _JapCounterScreenState extends State<JapCounterScreen> {
       await prefs.setBool('last_jap_custom', entry.isCustom);
     } catch (_) {}
 
+    // Show Pre-Chant Setup Popup (Select 1 Image from up to 6 + Voice Effect + Background Instrumental Song)
+    // whenever starting/continuing a chant (skipped only if viewing already-completed Live Darshan video).
+    JapPreChantSelection? preChantSelection;
+    final bool isAlreadyDone = entry.progress >= safeTarget;
+    if (!isAlreadyDone) {
+      if (!mounted) return;
+      preChantSelection = await JapPreChantSetupSheet.show(context, entry);
+      if (preChantSelection == null || !mounted) return; // User closed popup
+    }
+
     final Widget destination;
     final selectedShape = (entry.particleShape ?? '').toLowerCase();
     if (selectedShape == 'dhup' || selectedShape == 'dhoop_smoke_reveal') {
-      destination = DhupJapScreen(entry: entry);
+      destination = DhupJapScreen(entry: entry, preChantSelection: preChantSelection);
     } else if (selectedShape == 'jal') {
       destination = JalJapScreen(entry: entry);
     } else if (selectedShape == 'prakash') {
@@ -638,7 +652,7 @@ class _JapCounterScreenState extends State<JapCounterScreen> {
     } else if (selectedShape == 'pushp') {
       destination = PushpVarshaJapScreen(entry: entry);
     } else {
-      destination = CinematicJapScreen(entry: entry);
+      destination = CinematicJapScreen(entry: entry, preChantSelection: preChantSelection);
     }
 
     final updatedProgress = await Navigator.push<int>(

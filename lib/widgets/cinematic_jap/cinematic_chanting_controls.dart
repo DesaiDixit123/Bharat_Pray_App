@@ -102,8 +102,33 @@ class CinematicChantingControls extends StatelessWidget {
                   width: 1.8,
                 ),
               ),
-              child: const Center(
-                child: Icon(Icons.play_arrow_rounded, color: Colors.white, size: 36),
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '$count',
+                      style: GoogleFonts.outfit(
+                        fontSize: count >= 100 ? 21 : 25,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                        height: 1.0,
+                        shadows: const [
+                          Shadow(color: Colors.black38, blurRadius: 4),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      '/ $target',
+                      style: GoogleFonts.outfit(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white.withValues(alpha: 0.85),
+                        height: 1.1,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

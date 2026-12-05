@@ -9,7 +9,8 @@ class JapBackgroundDhunService {
   String? _currentTrack;
   bool _isPlaying = false;
   bool _isEnabled = true;
-  double _volume = 0.22; // 22% meditative background: soft, audible, peaceful
+  double _volume = 0.12; // 12% ultra-soft meditative background so chant voice is crystal clear
+  double _playbackRate = 0.82; // Slow, peaceful devotional tempo
 
   /// User/developer extensible registry for deity-specific background dhun tracks.
   static final Map<String, String> customDhunRegistry = {};
@@ -161,7 +162,9 @@ class JapBackgroundDhunService {
       await _player.stop();
       await _player.setReleaseMode(ReleaseMode.loop);
       await _player.setVolume(_volume);
+      await _player.setPlaybackRate(_playbackRate).catchError((_) {});
       await _player.play(_buildSource(track));
+      await _player.setPlaybackRate(_playbackRate).catchError((_) {});
       _isPlaying = true;
 
       debugPrint('[JapDhunService] Playing devotional background dhun: $track at volume: $_volume');
