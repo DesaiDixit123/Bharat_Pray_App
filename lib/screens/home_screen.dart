@@ -42,7 +42,8 @@ import 'details/notification_screen.dart';
 import 'details/messages_screen.dart';
 import '../models/notification_model.dart';
 import '../services/yatra_personal_chat_service.dart';
-import '../widgets/user_avatar.dart';
+import '../widgets/home/home_redesign_widgets.dart';
+import 'profile/jap_dashboard_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -106,6 +107,17 @@ class _HomeScreenState extends State<HomeScreen> {
   // Dynamic Festival Cards state (Configurable from Admin: date, color, image)
   List<Map<String, dynamic>> _festivalCards = [];
 
+  // Dynamic Spiritual Analytics state (from GET /user/profile-stats & GET /user/jap-dashboard)
+  bool _isLoadingAnalytics = true;
+  int _statBhajans = 0;
+  int _statGranths = 0;
+  int _statJaps = 0;
+  int _statYatras = 0;
+  int? _weeklyProgressPercent;
+  List<double> _weeklyActivityValues = const [0, 0, 0, 0, 0, 0, 0];
+  List<String> _weeklyDayLabels = const ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  int? _weeklyGrowthPercent;
+
   // Dynamic state for the 4 Home Devotional Cards (Yatra, Jap, Bhajan, Granth)
   String _yatraCardTitle = 'Somnath Temple';
   String _yatraCardImage = 'assets/images/h1.jpg';
@@ -118,7 +130,7 @@ class _HomeScreenState extends State<HomeScreen> {
   JapConfig? _lastJapEntry;
 
   String _granthCardTitle = 'Shrimad Bhagava..';
-  String _granthCardImage = 'assets/images/h4.jpg';
+  String _granthCardImage = 'assets/images/bhagavad_gita_card.png';
   double _granthCardProgress = 0.0;
 
   static const String _yatraCardIconSvg = '''<svg width="17" height="24" viewBox="0 0 17 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -185,9 +197,86 @@ class _HomeScreenState extends State<HomeScreen> {
         _loadProfileName(),
         _loadFestivals(),
         _loadHomeFourCardsProgress(),
+        _fetchSpiritualAnalytics(),
       ]);
     } catch (e) {
       debugPrint('Error refreshing home screen: $e');
+    }
+  }
+
+  Future<void> _fetchSpiritualAnalytics() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('auth_token') ?? prefs.getString('token') ?? '';
+      if (token.isEmpty) {
+        if (mounted) {
+          setState(() => _isLoadingAnalytics = false);
+        }
+        return;
+      }
+
+      final results = await Future.wait([
+        ApiService.getUserProfileStats(token).catchError((_) => <String, dynamic>{}),
+        ApiService.getJapDashboard(token).catchError((_) => <String, dynamic>{}),
+      ]);
+
+      final stats = results[0];
+      final japDash = results[1];
+
+      final bhajans = (stats['bhajansCount'] as num?)?.toInt() ?? 0;
+      final granths = (stats['granthsCount'] as num?)?.toInt() ?? 0;
+      final japs = (stats['totalJap'] as num?)?.toInt() ?? 0;
+      final yatras = (stats['yatrasCount'] as num?)?.toInt() ?? 0;
+      final serverProgress = (stats['weeklyProgressPercent'] as num?)?.toInt();
+
+      final rawGraph = (japDash['dailyGraph'] as List?)
+              ?.whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList() ??
+          [];
+
+      final values = <double>[];
+      final labels = <String>[];
+      if (rawGraph.isNotEmpty) {
+        for (final item in rawGraph) {
+          values.add(((item['totalChants'] as num?)?.toDouble() ?? 0.0));
+          final lbl = (item['label'] ?? '').toString().trim();
+          labels.add(lbl.isNotEmpty ? (lbl.length > 3 ? lbl.substring(0, 3) : lbl) : '');
+        }
+      }
+
+      // "This Week" % = real active days (days with Jap chants > 0) in the last 7 days from /user/jap-dashboard
+      int? computedWeekly;
+      if (rawGraph.isNotEmpty) {
+        final activeDays = values.where((v) => v > 0).length;
+        computedWeekly = ((activeDays / rawGraph.length) * 100).round();
+      }
+
+      final summary = japDash['summary'] is Map
+          ? Map<String, dynamic>.from(japDash['summary'] as Map)
+          : <String, dynamic>{};
+      final serverGrowth = (summary['growthPercent'] as num?)?.toInt();
+
+      if (mounted) {
+        setState(() {
+          _statBhajans = bhajans;
+          _statGranths = granths;
+          _statJaps = japs;
+          _statYatras = yatras;
+          _weeklyProgressPercent = serverProgress ?? computedWeekly ?? 0;
+          if (values.length >= 2) {
+            _weeklyActivityValues = values;
+            _weeklyDayLabels = labels;
+          }
+          _weeklyGrowthPercent = serverGrowth;
+          _isLoadingAnalytics = false;
+        });
+      }
+    } catch (e) {
+      debugPrint('Error fetching spiritual analytics: $e');
+      if (mounted) {
+        setState(() => _isLoadingAnalytics = false);
+      }
     }
   }
 
@@ -211,6 +300,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     // Fetch live dashboard data from backend
     _fetchDashboardData();
+    _fetchSpiritualAnalytics();
     _loadHomeFourCardsProgress();
     _initYatraGroupSocket();
   }
@@ -880,106 +970,26 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildDynamicHeader() {
     final greeting = _getGreeting();
     final icon = _getGreetingIcon();
-    final profilePicUrl = _resolveProfilePic(_profilePic);
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(0, 20, 0, 10),
-      child: SizedBox(
-        height: 48,
-        width: double.infinity,
-        child: Stack(
-          children: [
-            // Left side: User Avatar & Info
-            Positioned(
-              left: 20,
-              top: 0,
-              child: Row(
-                children: [
-                  UserAvatar(
-                    profilePic: _profilePic,
-                    userName: LocalizedApiHelper.parse(_profileName),
-                    size: 48,
-                    borderColor: const Color(0xFFFF7700).withValues(alpha: 0.2),
-                    borderWidth: 1.5,
-                  ),
-                  const SizedBox(width: 12),
-                  // User Info
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            _getDivineSalutation(),
-                            style: GoogleFonts.outfit(
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
-                              color: const Color(0xFF2E2A36),
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          const Text('🙏', style: TextStyle(fontSize: 14)),
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '$greeting, ${LocalizedApiHelper.parse(_profileName)} $icon',
-                        style: GoogleFonts.outfit(
-                          fontSize: 13,
-                          color: const Color(0xFF2E2A36).withValues(alpha: 0.6),
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            
-            // Mail Action Button
-            Positioned(
-              left: 317,
-              top: 12,
-              width: 24,
-              height: 24,
-              child: GestureDetector(
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (context) => const MessagesScreen()),
-                ).then((_) {
-                  YatraPersonalChatService().refreshUnreadCount();
-                  _fetchDashboardData();
-                }),
-                child: SvgPicture.string(
-                  _getMailSvg(_messageCount),
-                  width: 24,
-                  height: 24,
-                ),
-              ),
-            ),
-            
-            // Notification Bell Action Button
-            Positioned(
-              left: 349,
-              top: 12,
-              width: 24,
-              height: 24,
-              child: GestureDetector(
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (context) => const NotificationScreen()),
-                ).then((_) => _fetchDashboardData()),
-                child: SvgPicture.string(
-                  _getBellSvg(_notificationCount),
-                  width: 24,
-                  height: 24,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
+    return HomeHeader(
+      profilePic: _profilePic,
+      userName: LocalizedApiHelper.parse(_profileName),
+      salutation: _getDivineSalutation(),
+      greetingLine: '$greeting, ${LocalizedApiHelper.parse(_profileName)} $icon',
+      mailSvg: _getMailSvg(_messageCount),
+      bellSvg: _getBellSvg(_notificationCount),
+      onAvatarTap: () => _switchTab(4),
+      onMailTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (context) => const MessagesScreen()),
+      ).then((_) {
+        YatraPersonalChatService().refreshUnreadCount();
+        _fetchDashboardData();
+      }),
+      onBellTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (context) => const NotificationScreen()),
+      ).then((_) => _fetchDashboardData()),
     );
   }
 
@@ -1302,82 +1312,23 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildSearchBar() {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 8.0),
-      child: Container(
-        height: 48,
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(30),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.03),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-          border: Border.all(
-            color: const Color(0xFFEFE6DB),
-            width: 1.0,
-          ),
-        ),
-        child: TextField(
-          controller: _searchController,
-          focusNode: _searchFocusNode,
-          onChanged: _onSearchChanged,
-          onSubmitted: (val) => _performSearch(val.trim()),
-          textInputAction: TextInputAction.search,
-          style: GoogleFonts.outfit(color: const Color(0xFF2E2A36), fontSize: 14),
-          decoration: InputDecoration(
-            hintText: LocalizedApiHelper.parse('Search gods, temples, bhajans...'),
-            hintStyle: GoogleFonts.outfit(
-              color: const Color(0xFF2E2A36).withValues(alpha: 0.4),
-              fontSize: 14,
-            ),
-            prefixIcon: const Icon(
-              Icons.search_rounded,
-              color: Color(0xFF8C8797),
-            ),
-            suffixIcon: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_isSearching)
-                  const Padding(
-                    padding: EdgeInsets.only(right: 8.0),
-                    child: SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        valueColor: AlwaysStoppedAnimation<Color>(Color(0xFFFF7A00)),
-                      ),
-                    ),
-                  ),
-                if (_searchController.text.isNotEmpty || _searchFocusNode.hasFocus)
-                  GestureDetector(
-                    onTap: () {
-                      if (_searchController.text.isNotEmpty) {
-                        _clearSearch();
-                      } else {
-                        _searchFocusNode.unfocus();
-                      }
-                    },
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 10.0),
-                      child: Icon(
-                        Icons.close_rounded,
-                        size: 20,
-                        color: Color(0xFF8C8797),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-            border: InputBorder.none,
-            contentPadding: const EdgeInsets.symmetric(vertical: 13),
-          ),
-        ),
-      ),
+    return SpiritualSearchBar(
+      controller: _searchController,
+      focusNode: _searchFocusNode,
+      hintText: LocalizedApiHelper.parse('Search gods, temples, bhajans, granth...'),
+      isSearching: _isSearching,
+      onChanged: _onSearchChanged,
+      onSubmitted: (val) => _performSearch(val.trim()),
+      onClear: () {
+        if (_searchController.text.isNotEmpty) {
+          _clearSearch();
+        } else {
+          _searchFocusNode.unfocus();
+        }
+      },
+      onMicTap: () {
+        _searchFocusNode.requestFocus();
+      },
     );
   }
 
@@ -2264,15 +2215,15 @@ class _HomeScreenState extends State<HomeScreen> {
                         ? Image.network(
                             image,
                             fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => Image.asset('assets/images/h3.jpg', fit: BoxFit.cover),
+                            errorBuilder: (_, __, ___) => Image.asset('assets/images/ram_bhajan.png', fit: BoxFit.cover),
                           )
                         : (image.isNotEmpty
                             ? Image.asset(
                                 image,
                                 fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => Image.asset('assets/images/h3.jpg', fit: BoxFit.cover),
+                                errorBuilder: (_, __, ___) => Image.asset('assets/images/ram_bhajan.png', fit: BoxFit.cover),
                               )
-                            : Image.asset('assets/images/h3.jpg', fit: BoxFit.cover)),
+                            : Image.asset('assets/images/ram_bhajan.png', fit: BoxFit.cover)),
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -2326,6 +2277,35 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  ({String month, String day}) _extractEventDateParts(Map<String, dynamic> fest) {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    final rawDate = (fest['date'] ?? fest['startDate'] ?? '').toString().trim();
+    final parsed = DateTime.tryParse(rawDate);
+    if (parsed != null) {
+      return (month: months[parsed.month - 1], day: '${parsed.day}');
+    }
+    final text = (fest['formattedDate'] ?? fest['dateText'] ?? '').toString().trim();
+    if (text.isNotEmpty) {
+      final parts = text.split(RegExp(r'[\s,/-]+')).where((e) => e.isNotEmpty).toList();
+      String m = '';
+      String d = '';
+      for (final p in parts) {
+        if (d.isEmpty && RegExp(r'^\d{1,2}$').hasMatch(p)) {
+          d = p;
+        } else if (m.isEmpty && RegExp(r'^[A-Za-z]{3,}').hasMatch(p)) {
+          m = p.substring(0, 3);
+        }
+      }
+      if (m.isNotEmpty || d.isNotEmpty) {
+        return (month: m.isNotEmpty ? m : 'Date', day: d.isNotEmpty ? d : '--');
+      }
+    }
+    return (month: 'Soon', day: '--');
+  }
+
   Widget _buildHomeTabBody() {
     final Widget bodyContent;
     if (_searchQuery.trim().isNotEmpty) {
@@ -2334,7 +2314,7 @@ class _HomeScreenState extends State<HomeScreen> {
       bodyContent = _buildRecentSearchesView();
     } else {
       bodyContent = RefreshIndicator(
-        color: const Color(0xFFFF7700),
+        color: HomeThemeTokens.primaryOrange,
         backgroundColor: Colors.white,
         onRefresh: _onRefreshHome,
         child: SingleChildScrollView(
@@ -2342,216 +2322,283 @@ class _HomeScreenState extends State<HomeScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // 3. Featured Darshan Carousel Banner (Dynamic API + Pagination Dots)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 10.0),
+                padding: const EdgeInsets.only(top: 2.0, bottom: 14.0),
                 child: SizedBox(
-                  height: 353,
+                  height: 224,
                   child: _buildHeroSection(),
                 ),
               ),
 
-            // 4. Categories Section (Bhajan, Granth, Utsav Vibes)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20.0),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: _buildSvgCategoryCard(
-                      svgAsset: 'assets/images/cat_bhajan.svg',
-                      label: _getCategoryLabel('bhajan'),
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(builder: (context) => const BhajanDashboardScreen()),
+              // 4. Three Quick Access Category Cards (Bhajan, Granth, Utsav Vibes)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 18.0),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: QuickAccessCategoryCard(
+                        label: _getCategoryLabel('bhajan'),
+                        isHighlighted: true,
+                        iconWidget: SvgPicture.asset(
+                          'assets/images/cat_bhajan.svg',
+                          width: 32,
+                          height: 32,
+                        ),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (context) => const BhajanDashboardScreen()),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _buildSvgCategoryCard(
-                      svgAsset: 'assets/images/cat_granth.svg',
-                      label: _getCategoryLabel('granth'),
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(builder: (context) => const GranthScreen()),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: QuickAccessCategoryCard(
+                        label: _getCategoryLabel('granth'),
+                        iconWidget: SvgPicture.asset(
+                          'assets/images/cat_granth.svg',
+                          width: 32,
+                          height: 32,
+                        ),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (context) => const GranthScreen()),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _buildSvgCategoryCard(
-                      svgAsset: 'assets/images/cat_utsav.svg',
-                      label: _getCategoryLabel('utsav'),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: QuickAccessCategoryCard(
+                        label: _getCategoryLabel('utsav'),
+                        iconWidget: SvgPicture.asset(
+                          'assets/images/cat_utsav.svg',
+                          width: 32,
+                          height: 32,
+                        ),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (context) => const FestivalsHomeTabContent()),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+
+              // 5. Side-by-Side Analytics Cards (Your Spiritual Journey + Activity Insights)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 18.0),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final journeyCard = SpiritualJourneyCard(
+                      isLoading: _isLoadingAnalytics,
+                      progressPercent: _weeklyProgressPercent,
+                      bhajansCount: _statBhajans,
+                      granthReadCount: _statGranths,
+                      japOrDarshanLabel: LocalizedApiHelper.parse('Jap'),
+                      japOrDarshanCount: _statJaps,
+                      utsavOrYatraLabel: LocalizedApiHelper.parse('Yatra'),
+                      utsavOrYatraCount: _statYatras,
+                      onTap: () => _switchTab(4),
+                    );
+                    final insightsCard = ActivityInsightsCard(
+                      isLoading: _isLoadingAnalytics,
+                      weeklyValues: _weeklyActivityValues,
+                      dayLabels: _weeklyDayLabels,
+                      growthPercent: _weeklyGrowthPercent,
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => const JapDashboardScreen()),
+                      ),
+                    );
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        journeyCard,
+                        const SizedBox(height: 12),
+                        insightsCard,
+                      ],
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // 6. Continue Your Journey Section Header + Horizontal Scroll Cards
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
+                child: Row(
+                  children: [
+                    Text(
+                      LocalizedApiHelper.parse('Continue Your Journey'),
+                      style: GoogleFonts.outfit(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                        color: HomeThemeTokens.primaryText,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                    const Spacer(),
+                    GestureDetector(
+                      onTap: () => _switchTab(3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            LocalizedApiHelper.parse('View All'),
+                            style: GoogleFonts.outfit(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: HomeThemeTokens.primaryOrange,
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          const Icon(
+                            Icons.chevron_right_rounded,
+                            size: 16,
+                            color: HomeThemeTokens.primaryOrange,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              SizedBox(
+                height: 138,
+                child: AnimatedBuilder(
+                  animation: Listenable.merge([
+                    BhajanLibraryService.instance,
+                    BhajanAudioService.instance.currentTrackNotifier,
+                    BhajanAudioService.instance.positionNotifier,
+                    BhajanAudioService.instance.durationNotifier,
+                  ]),
+                  builder: (context, _) {
+                    final audio = BhajanAudioService.instance;
+                    final lib = BhajanLibraryService.instance;
+                    final recentBhajan = audio.currentTrack ??
+                        (lib.recentTracks.isNotEmpty
+                            ? lib.recentTracks.first
+                            : (lib.downloadedTracks.isNotEmpty ? lib.downloadedTracks.first : null));
+
+                    final String bhajanTitle = (recentBhajan != null && recentBhajan.title.trim().isNotEmpty)
+                        ? recentBhajan.title
+                        : 'Bhajan';
+                    final String rawBhajanImg = (recentBhajan != null && recentBhajan.imagePath.trim().isNotEmpty)
+                        ? (lib.getLocalImagePath(recentBhajan.id) ?? recentBhajan.imagePath)
+                        : '';
+                    final String bhajanImage = rawBhajanImg.isNotEmpty ? rawBhajanImg : 'assets/images/ram_bhajan.png';
+
+                    double bhajanProgress = 0.0;
+                    if (audio.currentTrack != null && audio.duration.inMilliseconds > 0) {
+                      bhajanProgress = (audio.position.inMilliseconds / audio.duration.inMilliseconds).clamp(0.0, 1.0);
+                    } else if (recentBhajan != null && recentBhajan.id.isNotEmpty) {
+                      bhajanProgress = audio.getSavedProgressSync(recentBhajan.id);
+                    }
+
+                    final List<Widget> journeyCards = [
+                      ContinueJourneyCard(
+                        title: LocalizedApiHelper.parse(_yatraCardTitle),
+                        imageWidget: _buildCardDynamicImage(_yatraCardImage, 'assets/images/h1.jpg'),
+                        progress: _yatraCardProgress,
+                        onTap: _openRecentYatraFromHome,
+                      ),
+                      ContinueJourneyCard(
+                        title: LocalizedApiHelper.parse(_japCardTitle),
+                        imageWidget: _buildCardDynamicImage(_japCardImage, 'assets/images/h2.jpg'),
+                        progress: _japCardProgress,
+                        onTap: _openLastJapFromHome,
+                      ),
+                      ContinueJourneyCard(
+                        title: LocalizedApiHelper.parse(bhajanTitle),
+                        imageWidget: _buildCardDynamicImage(bhajanImage, 'assets/images/ram_bhajan.png'),
+                        progress: bhajanProgress,
+                        onTap: _openRecentBhajanFromHome,
+                      ),
+                      ContinueJourneyCard(
+                        title: LocalizedApiHelper.parse(_granthCardTitle),
+                        imageWidget: _buildCardDynamicImage(_granthCardImage, 'assets/images/bhagavad_gita_card.png'),
+                        progress: _granthCardProgress,
+                        onTap: _openRecentGranthFromHome,
+                      ),
+                    ];
+
+                    // Append dynamic festivals from backend API if available
+                    for (final fest in _festivalCards.take(4)) {
+                      final fTitle = (fest['title'] ?? fest['name'] ?? '').toString().trim();
+                      final fImg = (fest['imageUrl'] ?? fest['banner'] ?? fest['image'] ?? '').toString().trim();
+                      if (fTitle.isNotEmpty) {
+                        journeyCards.add(
+                          ContinueJourneyCard(
+                            title: LocalizedApiHelper.parse(fTitle),
+                            imageWidget: _buildFestivalImage(fImg),
+                            onTap: () => Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (context) => const FestivalsHomeTabContent()),
+                            ),
+                          ),
+                        );
+                      }
+                    }
+
+                    return ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      physics: const BouncingScrollPhysics(),
+                      padding: const EdgeInsets.symmetric(horizontal: 18.0),
+                      itemCount: journeyCards.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 10),
+                      itemBuilder: (_, i) => journeyCards[i],
+                    );
+                  },
+                ),
+              ),
+
+              // 7. Upcoming Spiritual Events Banner (100% Dynamic from _festivalCards API)
+              if (_festivalCards.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                Builder(
+                  builder: (context) {
+                    final fest = _festivalCards.first;
+                    final title = (fest['title'] ?? fest['name'] ?? 'Spiritual Event').toString().trim();
+                    final subtitle = (fest['subtitle'] ??
+                            fest['description'] ??
+                            fest['short_desc'] ??
+                            'Special Prayers & Bhajan')
+                        .toString()
+                        .trim();
+                    final bannerImg = (fest['imageUrl'] ?? fest['banner'] ?? fest['image'] ?? '').toString();
+                    final dateParts = _extractEventDateParts(fest);
+
+                    return UpcomingEventBannerCard(
+                      monthLabel: dateParts.month,
+                      dayLabel: dateParts.day,
+                      title: LocalizedApiHelper.parse(title.isNotEmpty ? title : 'Spiritual Event'),
+                      subtitle: LocalizedApiHelper.parse(
+                        subtitle.isNotEmpty ? subtitle : 'Special Prayers & Bhajan',
+                      ),
+                      artworkWidget: _buildFestivalImage(bannerImg),
                       onTap: () => Navigator.push(
                         context,
                         MaterialPageRoute(builder: (context) => const FestivalsHomeTabContent()),
                       ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 14),
+                    );
+                  },
+                ),
+              ],
 
-            // 5. Devotional 4-Card Horizontal Slider (Yatra, Jap, Bhajan, Granth)
-            SizedBox(
-              height: 208,
-              child: AnimatedBuilder(
-                animation: Listenable.merge([
-                  BhajanLibraryService.instance,
-                  BhajanAudioService.instance.currentTrackNotifier,
-                  BhajanAudioService.instance.positionNotifier,
-                  BhajanAudioService.instance.durationNotifier,
-                ]),
-                builder: (context, _) {
-                  final audio = BhajanAudioService.instance;
-                  final lib = BhajanLibraryService.instance;
-                  final recentBhajan = audio.currentTrack ??
-                      (lib.recentTracks.isNotEmpty
-                          ? lib.recentTracks.first
-                          : (lib.downloadedTracks.isNotEmpty ? lib.downloadedTracks.first : null));
-
-                  final String bhajanTitle = (recentBhajan != null && recentBhajan.title.trim().isNotEmpty)
-                      ? recentBhajan.title
-                      : 'Mere Ghar ram aay..';
-                  final String rawBhajanImg = (recentBhajan != null && recentBhajan.imagePath.trim().isNotEmpty)
-                      ? (lib.getLocalImagePath(recentBhajan.id) ?? recentBhajan.imagePath)
-                      : '';
-                  final bool useDefaultBhajanArt = rawBhajanImg.isEmpty ||
-                      rawBhajanImg.startsWith('assets/') ||
-                      bhajanTitle.toLowerCase().contains('mere ghar');
-                  final String bhajanImage = useDefaultBhajanArt ? 'assets/images/h3.jpg' : rawBhajanImg;
-
-                  double bhajanProgress = 0.0;
-                  if (audio.currentTrack != null && audio.duration.inMilliseconds > 0) {
-                    bhajanProgress = (audio.position.inMilliseconds / audio.duration.inMilliseconds).clamp(0.0, 1.0);
-                  } else if (recentBhajan != null && recentBhajan.id.isNotEmpty) {
-                    bhajanProgress = audio.getSavedProgressSync(recentBhajan.id);
-                  }
-
-                  return ListView(
-                    scrollDirection: Axis.horizontal,
-                    physics: const BouncingScrollPhysics(),
-                    padding: const EdgeInsets.symmetric(horizontal: 20.0),
-                    children: [
-                      // Card 1: Recent / Pending Yatra
-                      _buildNotchedDevotionalCard(
-                        title: LocalizedApiHelper.parse(_yatraCardTitle),
-                        imageUrl: _yatraCardImage,
-                        fallbackAsset: 'assets/images/h1.jpg',
-                        imageAlignment: const Alignment(-0.18, 0.0),
-                        imageScale: 1.0,
-                        badgeSvg: _yatraCardIconSvg,
-                        svgWidth: 17,
-                        svgHeight: 24,
-                        progress: _yatraCardProgress,
-                        showProgressBar: _yatraCardProgress > 0,
-                        onTap: _openRecentYatraFromHome,
-                      ),
-                      const SizedBox(width: 10),
-
-                      // Card 2: Last Jap
-                      _buildNotchedDevotionalCard(
-                        title: LocalizedApiHelper.parse(_japCardTitle),
-                        imageUrl: _japCardImage,
-                        fallbackAsset: 'assets/images/h2.jpg',
-                        imageAlignment: const Alignment(0.0, -0.05),
-                        imageScale: 1.16,
-                        badgeSvg: _japCardIconSvg,
-                        svgWidth: 20,
-                        svgHeight: 24,
-                        progress: _japCardProgress,
-                        showProgressBar: _japCardProgress > 0,
-                        onTap: _openLastJapFromHome,
-                      ),
-                      const SizedBox(width: 10),
-
-                      // Card 3: Bhajan (Recent Bhajan -> Opens BhajanNowPlayingScreen & Resumes)
-                      _buildNotchedDevotionalCard(
-                        title: LocalizedApiHelper.parse(bhajanTitle),
-                        imageUrl: bhajanImage,
-                        fallbackAsset: 'assets/images/h3.jpg',
-                        imageAlignment: const Alignment(0.0, -0.10),
-                        imageScale: 1.04,
-                        badgeSvg: _bhajanCardIconSvg,
-                        svgWidth: 17,
-                        svgHeight: 24.54,
-                        progress: bhajanProgress,
-                        showProgressBar: bhajanProgress > 0,
-                        onTap: _openRecentBhajanFromHome,
-                      ),
-                      const SizedBox(width: 10),
-
-                      // Card 4: Recent Granth (No default half status bar)
-                      _buildNotchedDevotionalCard(
-                        title: LocalizedApiHelper.parse(_granthCardTitle),
-                        imageUrl: _granthCardImage,
-                        fallbackAsset: 'assets/images/h4.jpg',
-                        imageAlignment: const Alignment(0.0, -0.52),
-                        imageScale: 1.08,
-                        badgeSvg: _granthCardIconSvg,
-                        svgWidth: 24,
-                        svgHeight: 18,
-                        progress: _granthCardProgress,
-                        showProgressBar: _granthCardProgress > 0,
-                        onTap: _openRecentGranthFromHome,
-                      ),
-                    ],
-                  );
+              ValueListenableBuilder<BhajanTrackItem?>(
+                valueListenable: BhajanAudioService.instance.currentTrackNotifier,
+                builder: (context, activeTrack, _) {
+                  final double bottomClearance = activeTrack != null ? 196.0 : 120.0;
+                  return SizedBox(height: bottomClearance + MediaQuery.of(context).padding.bottom);
                 },
               ),
-            ),
-
-            if (_festivalCards.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              // 6. Festivals Horizontal Slider (Dynamic from Backend / Admin)
-              RepaintBoundary(
-                child: SizedBox(
-                  height: 286,
-                  child: ListView.separated(
-                    key: const PageStorageKey<String>('home_festivals_slider'),
-                    scrollDirection: Axis.horizontal,
-                    physics: const BouncingScrollPhysics(),
-                    padding: const EdgeInsets.symmetric(horizontal: 20.0),
-                    itemCount: _festivalCards.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 10),
-                    itemBuilder: (context, index) {
-                      final fest = _festivalCards[index];
-                      final title = (fest['title'] ?? fest['name'] ?? '').toString();
-                      final banner = (fest['imageUrl'] ?? fest['banner'] ?? fest['image'] ?? '').toString();
-                      final cardColor = fest['cardColor']?.toString();
-                      final startDate = (fest['date'] ?? fest['startDate'])?.toString();
-                      final dateText = fest['dateText']?.toString();
-                      final formattedDate = fest['formattedDate']?.toString();
-
-                      return SizedBox(
-                        width: 208,
-                        child: _buildFestivalCard(
-                          title: LocalizedApiHelper.parse(title.isNotEmpty ? title : 'Festival'),
-                          dateText: dateText,
-                          rawDate: startDate,
-                          formattedDate: formattedDate,
-                          imageUrl: banner,
-                          cardColorHex: cardColor,
-                          height: 286,
-                          onTap: null,
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ),
             ],
-            ValueListenableBuilder<BhajanTrackItem?>(
-              valueListenable: BhajanAudioService.instance.currentTrackNotifier,
-              builder: (context, activeTrack, _) {
-                final double bottomClearance = activeTrack != null ? 196.0 : 124.0;
-                return SizedBox(height: bottomClearance + MediaQuery.of(context).padding.bottom);
-              },
-            ),
-          ],
+          ),
         ),
-      ),
-    );
+      );
     }
 
     return SafeArea(
@@ -2840,11 +2887,11 @@ class _HomeScreenState extends State<HomeScreen> {
           statusBarColor: Colors.transparent,
           statusBarIconBrightness: Brightness.dark,
           statusBarBrightness: Brightness.light,
-          systemNavigationBarColor: Color(0xFFFFE8D6),
+          systemNavigationBarColor: HomeThemeTokens.mainBg,
           systemNavigationBarIconBrightness: Brightness.dark,
         ),
         child: Scaffold(
-          backgroundColor: const Color(0xFFFFE8D6), // Warm peach cream theme background matched to mockup
+          backgroundColor: HomeThemeTokens.mainBg,
           body: Stack(
             children: [
               tabBody,
@@ -2855,22 +2902,22 @@ class _HomeScreenState extends State<HomeScreen> {
                 bottom: 0,
                 height: MediaQuery.of(context).padding.bottom,
                 child: Container(
-                  color: const Color(0xFFFFE8D6),
+                  color: HomeThemeTokens.mainBg,
                 ),
               ),
               // Floating Bhajan Mini-Player (persistently visible across Home, Darshan, Jap, Yatra, Profile)
               Positioned(
                 left: 0,
                 right: 0,
-                bottom: 108 + MediaQuery.of(context).padding.bottom,
+                bottom: 102 + MediaQuery.of(context).padding.bottom,
                 child: const BhajanMiniPlayerWidget(bottomMargin: 0),
               ),
-              // 7. Custom Floating Arched Bottom Navigation Bar
+              // 7. Custom Floating Premium Bottom Navigation Bar
               Positioned(
-                left: 20,
-                right: 20,
-                bottom: 20 + MediaQuery.of(context).padding.bottom,
-                child: _buildBottomNavigationBar(),
+                left: 12,
+                right: 12,
+                bottom: 14 + MediaQuery.of(context).padding.bottom,
+                child: Center(child: _buildBottomNavigationBar()),
               ),
             ],
           ),
@@ -2930,18 +2977,56 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_liveDarshanBanners.isEmpty) {
       return _buildNoLiveDarshanCard();
     }
-    return PageView.builder(
-      controller: _pageController,
-      physics: const BouncingScrollPhysics(),
-      onPageChanged: (index) {
-        _currentPage = index;
-        _startCarouselTimer();
-      },
-      itemCount: _liveDarshanBanners.length,
-      itemBuilder: (context, index) {
-        final banner = _liveDarshanBanners[index];
-        return _buildHeroCard(banner);
-      },
+    final int dotCount = _liveDarshanBanners.length.clamp(1, 6);
+    final int activeDot = _currentPage % dotCount;
+
+    return Stack(
+      children: [
+        PageView.builder(
+          controller: _pageController,
+          physics: const BouncingScrollPhysics(),
+          onPageChanged: (index) {
+            if (mounted) {
+              setState(() => _currentPage = index);
+            } else {
+              _currentPage = index;
+            }
+            _startCarouselTimer();
+          },
+          itemCount: _liveDarshanBanners.length,
+          itemBuilder: (context, index) {
+            final banner = _liveDarshanBanners[index];
+            return _buildHeroCard(banner);
+          },
+        ),
+        if (_liveDarshanBanners.length > 1)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 12,
+            child: IgnorePointer(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: List.generate(dotCount, (i) {
+                  final bool isActive = i == activeDot;
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 240),
+                    curve: Curves.easeOutCubic,
+                    margin: const EdgeInsets.symmetric(horizontal: 3),
+                    width: isActive ? 14 : 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: isActive
+                          ? HomeThemeTokens.primaryOrange
+                          : Colors.white.withValues(alpha: 0.65),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                  );
+                }),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -3283,15 +3368,15 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // Helper: Swipable Hero Card for PageView
+  // Helper: Swipable Featured Darshan Hero Card for PageView
   Widget _buildHeroCard(Map<String, dynamic> banner) {
     final String title = LocalizedApiHelper.parse(
-      banner['title'] ?? 'Somnath Temple Darshan',
-      defaultValue: 'Somnath Temple Darshan',
+      banner['title'] ?? 'Sacred Darshan',
+      defaultValue: 'Sacred Darshan',
     );
     final String desc = LocalizedApiHelper.parse(
-      banner['desc'] ?? 'The first among the twelve sacred Aadi Jyotirlinga shrines of Lord Shiva.',
-      defaultValue: 'The first among the twelve sacred Aadi Jyotirlinga shrines of Lord Shiva.',
+      banner['desc'] ?? 'Daily darshan and sacred blessings.',
+      defaultValue: 'Daily darshan and sacred blessings.',
     );
     final String darshanId = (banner['id'] ?? banner['darshan_id'] ?? '').toString();
     final String views = banner['views']?.toString() ?? _formatViewerCount(banner['raw_views'], darshanId: darshanId);
@@ -3299,239 +3384,230 @@ class _HomeScreenState extends State<HomeScreen> {
     final bool isLive = banner['isLive'] == true;
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20.0),
-      child: SizedBox(
-        width: 353,
-        height: 353,
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(24),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.1),
-                blurRadius: 15,
-                offset: const Offset(0, 8),
-              ),
-            ],
+      padding: const EdgeInsets.symmetric(horizontal: 18.0),
+      child: Container(
+        height: 224,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(
+            color: HomeThemeTokens.goldenAccent.withValues(alpha: 0.35),
+            width: 1.0,
           ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(24),
-            child: Stack(
-              children: [
-                // Background image
-                Positioned.fill(
-                  child: _buildHeroBannerImage(
-                    image,
-                    title: title,
-                    desc: desc,
+          boxShadow: [
+            BoxShadow(
+              color: const Color(0xFF7A3B08).withValues(alpha: 0.18),
+              blurRadius: 16,
+              offset: const Offset(0, 8),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(21),
+          child: Stack(
+            children: [
+              // Background Temple Image
+              Positioned.fill(
+                child: _buildHeroBannerImage(
+                  image,
+                  title: title,
+                  desc: desc,
+                ),
+              ),
+              // Directional Left-to-Right + Bottom Readability Gradient (matches reference)
+              Positioned.fill(
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.centerLeft,
+                      end: Alignment.centerRight,
+                      stops: const [0.0, 0.56, 1.0],
+                      colors: [
+                        const Color(0xFF1A120C).withValues(alpha: 0.86),
+                        const Color(0xFF1A120C).withValues(alpha: 0.42),
+                        const Color(0xFF1A120C).withValues(alpha: 0.08),
+                      ],
+                    ),
                   ),
                 ),
-                // Gradient shader to darken bottom for text contrast
-                Positioned.fill(
+              ),
+              Positioned.fill(
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0.45, 1.0],
+                      colors: [
+                        Colors.transparent,
+                        const Color(0xFF1A0E06).withValues(alpha: 0.72),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              // Top-right Live Status Pill (only when stream is actively Live)
+              if (isLive)
+                Positioned(
+                  top: 12,
+                  right: 12,
                   child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          Colors.black.withValues(alpha: 0.1),
-                          Colors.black.withValues(alpha: 0.78),
-                        ],
-                      ),
+                      color: const Color(0xFFFF3B42),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SvgPicture.string(
+                          _radioSignalSvg,
+                          width: 14,
+                          height: 10,
+                          fit: BoxFit.contain,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          views.isNotEmpty
+                              ? '${LocalizedApiHelper.parse('Live')} • $views'
+                              : LocalizedApiHelper.parse('Live'),
+                          style: GoogleFonts.outfit(
+                            color: Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
 
-                // Top-right Badges (Live/Offline Status & Active Viewers)
-                Positioned(
-                  top: 15,
-                  right: 15,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // 1. LIVE / OFFLINE Status Badge
-                      if (isLive)
-                        Container(
-                          height: 40,
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
+              // Left-aligned Featured Darshan Badge, Serif Title, Description & Orange CTA
+              Positioned(
+                left: 16,
+                right: 88,
+                top: 14,
+                bottom: 24,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    // Featured Darshan Glass Badge
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(20),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                           decoration: BoxDecoration(
-                            color: const Color(0xFFFF3B42),
-                            borderRadius: BorderRadius.circular(9999),
+                            color: const Color(0xFF2B231D).withValues(alpha: 0.62),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: HomeThemeTokens.goldenAccent.withValues(alpha: 0.48),
+                              width: 0.9,
+                            ),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              SvgPicture.string(
-                                _radioSignalSvg,
-                                width: 20,
-                                height: 13.33,
-                                fit: BoxFit.contain,
+                              const Icon(
+                                Icons.workspace_premium_rounded,
+                                size: 13,
+                                color: HomeThemeTokens.goldenAccent,
                               ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: 4),
                               Text(
-                                LocalizedApiHelper.parse('Live'),
+                                LocalizedApiHelper.parse('Featured Darshan'),
                                 style: GoogleFonts.outfit(
                                   color: Colors.white,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.bold,
-                                  height: 1.2,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                             ],
                           ),
-                        )
-                      else
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(47),
-                          child: BackdropFilter(
-                            filter: ImageFilter.blur(sigmaX: 4.6, sigmaY: 4.6),
-                            child: Container(
-                              height: 40,
-                              padding: const EdgeInsets.symmetric(horizontal: 14),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF2A2A2A).withValues(alpha: 0.72),
-                                borderRadius: BorderRadius.circular(47),
-                                border: Border.all(
-                                  color: const Color(0x66FFFFFF),
-                                  width: 1.0,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 8,
-                                    height: 8,
-                                    decoration: const BoxDecoration(
-                                      color: Color(0xFFBDBDBD),
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 7),
-                                  Text(
-                                    LocalizedApiHelper.parse('Offline'),
-                                    style: GoogleFonts.outfit(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                      height: 1.2,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                        ),
+                      ),
+                    ),
+
+                    // Temple Title & Description
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.playfairDisplay(
+                            fontSize: 20,
+                            height: 1.12,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
                           ),
                         ),
-                      if (isLive) ...[
-                        const SizedBox(width: 8),
-
-                        // 2. Active Viewers Badge (only shown when stream is Live)
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(47),
-                          child: BackdropFilter(
-                            filter: ImageFilter.blur(sigmaX: 4.6, sigmaY: 4.6),
-                            child: Container(
-                              height: 40,
-                              padding: const EdgeInsets.symmetric(horizontal: 13),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF2A2A2A).withValues(alpha: 0.72),
-                                borderRadius: BorderRadius.circular(47),
-                                border: Border.all(
-                                  color: const Color(0x66FFFFFF),
-                                  width: 1.0,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  SvgPicture.string(
-                                    _eyeIconSvg,
-                                    width: 22,
-                                    height: 13.33,
-                                    fit: BoxFit.contain,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    views,
-                                    style: GoogleFonts.outfit(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.bold,
-                                      height: 1.2,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                        const SizedBox(height: 5),
+                        Text(
+                          desc,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.outfit(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w400,
+                            color: Colors.white.withValues(alpha: 0.86),
+                            height: 1.28,
                           ),
                         ),
                       ],
-                    ],
-                  ),
-                ),
+                    ),
 
-                // Text & Button details (Bottom)
-                Positioned(
-                  left: 20,
-                  right: 20,
-                  bottom: 20,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.outfit(
-                          fontSize: 19.5,
-                          height: 1.2,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.white,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        desc,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.poppins(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w400,
-                          color: Colors.white.withValues(alpha: 0.75),
-                          height: 16 / 14,
-                          letterSpacing: 0,
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      // Start Darshan Button
-                      SizedBox(
-                        height: 38,
-                        child: ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFFFF7A00),
-                            foregroundColor: Colors.white,
-                            elevation: 0,
-                            padding: const EdgeInsets.symmetric(horizontal: 20),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(20),
-                            ),
+                    // Start Darshan Orange Gradient Button
+                    GestureDetector(
+                      onTap: () => _openLiveDarshan(banner),
+                      child: Container(
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                            colors: [
+                              HomeThemeTokens.goldenAccent,
+                              HomeThemeTokens.primaryOrange,
+                            ],
                           ),
-                          onPressed: () => _openLiveDarshan(banner),
-                          child: Text(
-                            LocalizedApiHelper.parse('Start Darshan'),
-                            style: GoogleFonts.outfit(
-                              fontSize: 14,
-                              fontWeight: FontWeight.bold,
+                          borderRadius: BorderRadius.circular(20),
+                          boxShadow: [
+                            BoxShadow(
+                              color: HomeThemeTokens.primaryOrange.withValues(alpha: 0.45),
+                              blurRadius: 10,
+                              offset: const Offset(0, 4),
                             ),
-                          ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              LocalizedApiHelper.parse('Start Darshan'),
+                              style: GoogleFonts.outfit(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            const Icon(
+                              Icons.arrow_forward_rounded,
+                              size: 15,
+                              color: Colors.white,
+                            ),
+                          ],
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
@@ -3603,46 +3679,79 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildSvgCategoryCard({
     required String svgAsset,
     required String label,
+    String subtitle = '',
     required VoidCallback onTap,
   }) {
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        height: 111,
+        height: 112,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
         decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(12),
+          gradient: const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Colors.white, Color(0xFFFFF6EB)],
+          ),
+          borderRadius: BorderRadius.circular(20),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
+              color: const Color(0xFFFF7A00).withValues(alpha: 0.10),
+              blurRadius: 12,
+              offset: const Offset(0, 5),
             ),
           ],
           border: Border.all(
-            color: const Color(0xFFC8A882),
-            width: 1.0,
+            color: const Color(0xFFF3CFA8),
+            width: 1.1,
           ),
         ),
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.start,
-          crossAxisAlignment: CrossAxisAlignment.center,
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const SizedBox(height: 21), // top: 21px as per Figma
-            SvgPicture.asset(
-              svgAsset,
-              width: 42,
-              height: 42,
+            Container(
+              width: 48,
+              height: 48,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFFFFF1DC), Color(0xFFFFDFBA)],
+                ),
+                border: Border.all(
+                  color: const Color(0xFFFFB74D).withValues(alpha: 0.45),
+                ),
+              ),
+              child: SvgPicture.asset(
+                svgAsset,
+                width: 28,
+                height: 28,
+              ),
             ),
             const SizedBox(height: 8),
             Text(
               LocalizedApiHelper.parse(label),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: GoogleFonts.outfit(
-                color: const Color(0xFFFF7A00),
-                fontWeight: FontWeight.w600,
-                fontSize: 13,
+                color: const Color(0xFF2B1708),
+                fontWeight: FontWeight.w800,
+                fontSize: 12.5,
               ),
             ),
+            if (subtitle.isNotEmpty)
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.outfit(
+                  color: const Color(0xFFFF7A00),
+                  fontWeight: FontWeight.w600,
+                  fontSize: 10,
+                ),
+              ),
           ],
         ),
       ),
@@ -4122,28 +4231,36 @@ class _HomeScreenState extends State<HomeScreen> {
     final Color themeColor = _parseFestivalColor(cardColorHex, title);
 
     final calendarBadge = Container(
-      width: 21,
-      height: 38,
+      width: 42,
+      height: 46,
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(12),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.18),
+            blurRadius: 8,
+            offset: const Offset(0, 3),
+          ),
+        ],
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(12),
         child: Column(
           children: [
             // Top Month Header
             Container(
               width: double.infinity,
-              height: 12,
+              height: 16,
               color: themeColor,
               alignment: Alignment.center,
               child: Text(
-                LocalizedApiHelper.parse(month.toLowerCase()), // e.g. "Nov" -> "નવે"
+                LocalizedApiHelper.parse(month.toLowerCase()).toUpperCase(),
                 style: GoogleFonts.outfit(
                   color: Colors.white,
-                  fontSize: 7,
-                  fontWeight: FontWeight.bold,
+                  fontSize: 8.5,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.5,
                   height: 1.0,
                 ),
               ),
@@ -4152,27 +4269,26 @@ class _HomeScreenState extends State<HomeScreen> {
             Expanded(
               child: Container(
                 width: double.infinity,
-                color: themeColor.withValues(alpha: 0.12),
+                color: Colors.white,
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Text(
-                      date, // e.g. "07"
+                      date,
                       style: GoogleFonts.outfit(
-                        color: themeColor,
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
+                        color: const Color(0xFF2B1708),
+                        fontSize: 14,
+                        fontWeight: FontWeight.w900,
                         height: 1.0,
                       ),
                     ),
-                    const SizedBox(height: 0.5),
                     Text(
-                      LocalizedApiHelper.parse(day.toLowerCase()).toUpperCase(), // e.g. "SAT" -> "શનિ"
+                      LocalizedApiHelper.parse(day.toLowerCase()).toUpperCase(),
                       style: GoogleFonts.outfit(
-                        color: themeColor.withValues(alpha: 0.5),
-                        fontSize: 5.5,
-                        fontWeight: FontWeight.bold,
-                        height: 1.0,
+                        color: themeColor,
+                        fontSize: 7.5,
+                        fontWeight: FontWeight.w700,
+                        height: 1.1,
                       ),
                     ),
                   ],
@@ -4189,62 +4305,77 @@ class _HomeScreenState extends State<HomeScreen> {
       child: Container(
         height: height,
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(20),
           border: Border.all(
-            color: const Color(0xFFEFE6DB),
-            width: 1.0,
+            color: const Color(0xFFF3CFA8).withValues(alpha: 0.7),
+            width: 1.1,
           ),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withValues(alpha: 0.06),
-              blurRadius: 12,
-              offset: const Offset(0, 4),
+              color: const Color(0xFF8C3B00).withValues(alpha: 0.14),
+              blurRadius: 14,
+              offset: const Offset(0, 6),
             ),
           ],
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(19),
           child: Stack(
             children: [
               // Image
               Positioned.fill(
                 child: _buildFestivalImage(imageUrl),
               ),
-              // Colored bottom overlay gradient matching design
+              // Warm gradient overlay
               Positioned.fill(
                 child: Container(
                   decoration: BoxDecoration(
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
+                      stops: const [0.0, 0.45, 1.0],
                       colors: [
-                        themeColor.withValues(alpha: 0.0),
-                        themeColor.withValues(alpha: 0.9), // Rich solid color fade at the bottom
+                        Colors.black.withValues(alpha: 0.08),
+                        themeColor.withValues(alpha: 0.12),
+                        themeColor.withValues(alpha: 0.92),
                       ],
                     ),
                   ),
                 ),
               ),
-              // Date stamp & title Row – anchored to bottom of card
+              // Floating Top-Left Calendar Badge
               Positioned(
-                bottom: 16,
-                left: 16,
-                right: 16,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
+                top: 12,
+                left: 12,
+                child: calendarBadge,
+              ),
+              // Title at Bottom
+              Positioned(
+                bottom: 14,
+                left: 14,
+                right: 14,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    calendarBadge,
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        LocalizedApiHelper.parse(title),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.outfit(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 14,
-                        ),
+                    Text(
+                      LocalizedApiHelper.parse(title),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.outfit(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15.5,
+                        height: 1.2,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Container(
+                      width: 28,
+                      height: 3,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFD54F),
+                        borderRadius: BorderRadius.circular(4),
                       ),
                     ),
                   ],
@@ -4257,150 +4388,21 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // Helper: Custom Floating Arched Bottom Navigation Bar
+  // Helper: Premium Floating Bottom Navigation Bar
   Widget _buildBottomNavigationBar() {
-    return SizedBox(
-      width: 353,
-      height: 80,
-      child: Stack(
-        clipBehavior: Clip.none, // Allows Jap button to float above bar
-        children: [
-          // Arched background container with shadow and beige border
-          Positioned.fill(
-            child: CustomPaint(
-              painter: ArchedNavBarPainter(),
-            ),
-          ),
-          
-          // Home
-          Positioned(
-            left: 8,
-            top: 31,
-            width: 60,
-            height: 48,
-            child: _buildNavItem(
-              iconAsset: 'assets/images/nav_home.svg',
-              label: _getNavLabel(0),
-              isActive: _currentTab == 0,
-              onTap: () {
-                _clearSearch();
-                _switchTab(0);
-              },
-            ),
-          ),
-          
-          // Darshan
-          Positioned(
-            left: 76,
-            top: 31,
-            width: 60,
-            height: 48,
-            child: _buildNavItem(
-              iconAsset: 'assets/images/nav_darshan.svg',
-              label: _getNavLabel(1),
-              isActive: _currentTab == 1,
-              onTap: () {
-                _clearSearch();
-                _switchTab(1);
-              },
-            ),
-          ),
-          
-          // Jap (Floating Orange Circle with Highlighted Radial Gradient)
-          Positioned(
-            left: 147,
-            top: -2,
-            width: 60,
-            height: 60,
-            child: GestureDetector(
-              onTap: () {
-                _clearSearch();
-                _switchTab(2);
-              },
-              child: Container(
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: const RadialGradient(
-                    colors: [
-                      Color(0xFFFFAB5E), // Inner highlighted light orange
-                      Color(0xFFFF7A00), // Outer deep orange
-                    ],
-                    center: Alignment.center,
-                    radius: 0.5,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: const Color(0xFFFF7A00).withValues(alpha: 0.35),
-                      blurRadius: 12,
-                      offset: const Offset(0, 6),
-                    ),
-                  ],
-                ),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.start,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    const SizedBox(height: 13), // Logo top: 13px as per Figma
-                    SvgPicture.asset(
-                      'assets/images/nav_jap.svg',
-                      width: 24,
-                      height: 24,
-                      colorFilter: const ColorFilter.mode(
-                        Colors.white,
-                        BlendMode.srcIn,
-                      ),
-                    ),
-                    const SizedBox(height: 1), // Tightly aligned spacer
-                    Text(
-                      _getNavLabel(2),
-                      style: GoogleFonts.outfit(
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 11,
-                        height: 1.0,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          
-          // Yatra
-          Positioned(
-            left: 218,
-            top: 31,
-            width: 60,
-            height: 48,
-            child: _buildNavItem(
-              iconAsset: 'assets/images/nav_yatra.svg',
-              label: _getNavLabel(3),
-              isActive: _currentTab == 3,
-              onTap: () {
-                _clearSearch();
-                _switchTab(3);
-              },
-            ),
-          ),
-          
-          // Profile
-          Positioned(
-            left: 285,
-            top: 31,
-            width: 60,
-            height: 48,
-            child: _buildNavItem(
-              iconAsset: 'assets/images/nav_profile.svg',
-              label: _getNavLabel(4),
-              isActive: _currentTab == 4,
-              onTap: () {
-                _clearSearch();
-                _switchTab(4);
-              },
-            ),
-          ),
-        ],
-      ),
+    return PremiumBottomNavigation(
+      currentTab: _currentTab,
+      labels: [
+        _getNavLabel(0),
+        _getNavLabel(1),
+        _getNavLabel(2),
+        _getNavLabel(3),
+        _getNavLabel(4),
+      ],
+      onSelectTab: (index) {
+        _clearSearch();
+        _switchTab(index);
+      },
     );
   }
 

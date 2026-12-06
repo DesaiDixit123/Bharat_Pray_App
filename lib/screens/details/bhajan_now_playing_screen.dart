@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
 import '../../services/share_service.dart';
+import '../../widgets/bhajan/royal_scroll_bhajan_stage.dart';
 
 import '../../core/localization/localized_api_helper.dart';
 import '../../models/bhajan_track_item.dart';
@@ -45,6 +47,9 @@ class _BhajanNowPlayingScreenState extends State<BhajanNowPlayingScreen> with Si
   Duration _position = Duration.zero;
   _NowPlayingView _activeView = _NowPlayingView.player;
   bool _showUpNext = false;
+  final ScrollController _lyricsScrollController = ScrollController();
+  final GlobalKey _activeLyricLineKey = GlobalKey();
+  int _lastAutoScrolledLyricIndex = -1;
 
   Duration? _parseDuration(String? value) {
     if (value == null || !value.contains(':')) {
@@ -187,6 +192,7 @@ class _BhajanNowPlayingScreenState extends State<BhajanNowPlayingScreen> with Si
     audio.positionNotifier.removeListener(_onPositionChanged);
     audio.durationNotifier.removeListener(_onDurationChanged);
     _rotationController.dispose();
+    _lyricsScrollController.dispose();
     super.dispose();
   }
 
@@ -329,32 +335,93 @@ class _BhajanNowPlayingScreenState extends State<BhajanNowPlayingScreen> with Si
   }
 
   double get _progress {
-    return (_duration.inSeconds > 0) ? (_position.inSeconds / _duration.inSeconds).clamp(0.0, 1.0) : 0.0;
+    return (_duration.inMilliseconds > 0)
+        ? (_position.inMilliseconds / _duration.inMilliseconds).clamp(0.0, 1.0)
+        : 0.0;
+  }
+
+  double get _effectiveDurationSec {
+    if (_duration.inMilliseconds > 0) {
+      return _duration.inMilliseconds / 1000.0;
+    }
+    final parsed = _parseDuration(widget.currentTrack.duration);
+    if (parsed != null && parsed.inSeconds > 0) {
+      return parsed.inSeconds.toDouble();
+    }
+    return 240.0;
+  }
+
+  List<SyncedLyricLine> get _syncedLyrics =>
+      parseSyncedBhajanLyrics(_lyricsText, _effectiveDurationSec);
+
+  Future<void> _seekToSecond(double sec) async {
+    final target = Duration(milliseconds: (sec * 1000).round().clamp(0, _duration.inMilliseconds > 0 ? _duration.inMilliseconds : 3600000));
+    await BhajanAudioService.instance.seek(target);
+    if (mounted) {
+      setState(() => _position = target);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final bool isPlaying = _playerState == PlayerState.playing;
+    final double posSec = _position.inMilliseconds / 1000.0;
+    final double durSec = _effectiveDurationSec;
+    final syncedLines = _syncedLyrics;
+
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: const SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Brightness.dark,
-        statusBarBrightness: Brightness.light,
-        systemNavigationBarColor: Color(0xFFFFE8D6),
-        systemNavigationBarIconBrightness: Brightness.dark,
+        statusBarIconBrightness: Brightness.light,
+        statusBarBrightness: Brightness.dark,
+        systemNavigationBarColor: Color(0xFF210D04),
+        systemNavigationBarIconBrightness: Brightness.light,
       ),
       child: Scaffold(
-        backgroundColor: const Color(0xFFFFE8D6),
-        body: SafeArea(
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
-                child: _buildHeader(),
-              ),
-              Expanded(
-                child: _buildPlayerView(),
-              ),
-            ],
+        backgroundColor: const Color(0xFF261005),
+        body: Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Color(0xFF3E1C0A),
+                Color(0xFF2B1206),
+                Color(0xFF1B0A03),
+              ],
+            ),
+          ),
+          child: SafeArea(
+            child: Column(
+              children: [
+                // ── Royal Top Header + View Pill Switcher ──
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+                  child: _buildHeader(),
+                ),
+
+                // ── Main Animated Golden Scroll Stage / Full Synced Lyrics / Up Next ──
+                Expanded(
+                  child: _activeView == _NowPlayingView.player
+                      ? RoyalScrollBhajanStage(
+                          title: widget.currentTrack.title,
+                          singer: widget.currentTrack.singer,
+                          imagePath: widget.currentTrack.imagePath,
+                          lyricsLines: syncedLines,
+                          positionSec: posSec,
+                          durationSec: durSec,
+                          isPlaying: isPlaying,
+                          onSeekToSecond: _seekToSecond,
+                        )
+                      : _activeView == _NowPlayingView.lyrics
+                          ? _buildFullScrollLyricsView(syncedLines, posSec)
+                          : _buildUpNextRoyalView(),
+                ),
+
+                // ── Bottom Royal Mahogany & Gold Player Controls Dock ──
+                _buildRoyalControlDock(isPlaying),
+              ],
+            ),
           ),
         ),
       ),
@@ -362,26 +429,536 @@ class _BhajanNowPlayingScreenState extends State<BhajanNowPlayingScreen> with Si
   }
 
   Widget _buildHeader() {
-    return SizedBox(
-      height: 48,
-      width: double.infinity,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          // Left back arrow button
-          Positioned(
-            left: 0,
-            child: _BhajanBackButton(onTap: () => Navigator.pop(context)),
-          ),
-          // Screen Title
-          Text(
-            'Now Playing',
-            style: GoogleFonts.outfit(
-              fontSize: 18,
-              fontWeight: FontWeight.bold,
-              color: const Color(0xFF2E2A36),
+    return Row(
+      children: [
+        GestureDetector(
+          onTap: () => Navigator.pop(context),
+          child: Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: const Color(0xFFFFD54F).withValues(alpha: 0.14),
+              border: Border.all(
+                color: const Color(0xFFFFD54F).withValues(alpha: 0.40),
+              ),
+            ),
+            child: const Icon(
+              Icons.keyboard_arrow_down_rounded,
+              color: Color(0xFFFFE082),
+              size: 26,
             ),
           ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Container(
+            height: 40,
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              color: const Color(0xFF190902).withValues(alpha: 0.65),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(
+                color: const Color(0xFFD4AF37).withValues(alpha: 0.35),
+              ),
+            ),
+            child: Row(
+              children: [
+                _buildRoyalTabPill('✨ Bhajan', _NowPlayingView.player),
+                _buildRoyalTabPill('📜 Lyrics', _NowPlayingView.lyrics),
+                _buildRoyalTabPill('🎵 Queue', _NowPlayingView.upNext),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRoyalTabPill(String label, _NowPlayingView view) {
+    final selected = _activeView == view;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () => setState(() {
+          _activeView = view;
+          if (view == _NowPlayingView.lyrics) {
+            _lastAutoScrolledLyricIndex = -1;
+          }
+        }),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            gradient: selected
+                ? const LinearGradient(
+                    colors: [Color(0xFFEA580C), Color(0xFFF59E0B)],
+                  )
+                : null,
+          ),
+          child: Text(
+            label,
+            style: GoogleFonts.outfit(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: selected
+                  ? Colors.white
+                  : const Color(0xFFFFE082).withValues(alpha: 0.72),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRoyalControlDock(bool isPlaying) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(22),
+        color: const Color(0xFF1B0A03).withValues(alpha: 0.85),
+        border: Border.all(
+          color: const Color(0xFFD4AF37).withValues(alpha: 0.32),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.40),
+            blurRadius: 16,
+            offset: const Offset(0, -2),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Action Row: Like / Download / Playlist / Share
+          AnimatedBuilder(
+            animation: BhajanLibraryService.instance,
+            builder: (context, _) {
+              final lib = BhajanLibraryService.instance;
+              final liked = lib.isLiked(widget.currentTrack.id) || _isLiked;
+              final downloading = lib.isDownloading(widget.currentTrack.id);
+              final downloadPct = lib.getDownloadPercentage(widget.currentTrack.id);
+              final downloaded = lib.isDownloaded(widget.currentTrack.id);
+              final inAnyPlaylist = lib.playlists
+                  .any((p) => p.tracks.any((t) => t.id == widget.currentTrack.id));
+
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _royalActionIcon(
+                    liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                    liked ? 'Liked' : 'Like',
+                    color: liked ? const Color(0xFFFF5252) : const Color(0xFFFFE082),
+                    onTap: _toggleLike,
+                  ),
+                  if (downloading)
+                    _downloadProgressActionItem(downloadPct)
+                  else
+                    _royalActionIcon(
+                      downloaded ? Icons.download_done_rounded : Icons.download_rounded,
+                      downloaded ? 'Saved' : 'Download',
+                      color: downloaded ? const Color(0xFF69F0AE) : const Color(0xFFFFE082),
+                      onTap: downloaded ? null : _downloadTrack,
+                    ),
+                  _royalActionIcon(
+                    inAnyPlaylist ? Icons.playlist_add_check_rounded : Icons.playlist_add_rounded,
+                    'Playlist',
+                    color: inAnyPlaylist ? const Color(0xFFFFAB40) : const Color(0xFFFFE082),
+                    onTap: _openAddToPlaylist,
+                  ),
+                  _royalActionIcon(
+                    Icons.share_rounded,
+                    'Share',
+                    color: const Color(0xFFFFE082),
+                    onTap: _shareTrack,
+                  ),
+                ],
+              );
+            },
+          ),
+
+          const SizedBox(height: 6),
+
+          // Golden Seek Slider
+          SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              activeTrackColor: const Color(0xFFF59E0B),
+              inactiveTrackColor: const Color(0xFFFFE082).withValues(alpha: 0.22),
+              thumbColor: const Color(0xFFFFE082),
+              overlayColor: const Color(0xFFF59E0B).withValues(alpha: 0.22),
+              trackHeight: 3.4,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.5),
+            ),
+            child: Slider(
+              value: _progress,
+              min: 0,
+              max: 1,
+              onChanged: (value) async {
+                final targetMs = (value * _effectiveDurationSec * 1000).round();
+                final newPos = Duration(milliseconds: targetMs);
+                await BhajanAudioService.instance.seek(newPos);
+                if (mounted) setState(() => _position = newPos);
+              },
+            ),
+          ),
+
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  _formatTime(_position),
+                  style: GoogleFonts.outfit(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: const Color(0xFFFFE082).withValues(alpha: 0.8),
+                  ),
+                ),
+                Text(
+                  _formatTime(Duration(seconds: _effectiveDurationSec.round())),
+                  style: GoogleFonts.outfit(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: const Color(0xFFFFE082).withValues(alpha: 0.8),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 4),
+
+          // Transport Controls: Prev | Play/Pause | Next
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              IconButton(
+                icon: Icon(
+                  Icons.skip_previous_rounded,
+                  size: 36,
+                  color: _previousTrack == null
+                      ? const Color(0xFFFFE082).withValues(alpha: 0.25)
+                      : const Color(0xFFFFE082),
+                ),
+                onPressed: _previousTrack == null ? null : () => _openTrack(_previousTrack!),
+              ),
+              const SizedBox(width: 26),
+              GestureDetector(
+                onTap: _togglePlayback,
+                child: Container(
+                  height: 62,
+                  width: 62,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: const LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [Color(0xFFFFB74D), Color(0xFFEA580C)],
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
+                        blurRadius: 16,
+                        spreadRadius: 1,
+                      ),
+                    ],
+                  ),
+                  child: Icon(
+                    isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                    size: 36,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 26),
+              IconButton(
+                icon: Icon(
+                  Icons.skip_next_rounded,
+                  size: 36,
+                  color: _nextTrack == null
+                      ? const Color(0xFFFFE082).withValues(alpha: 0.25)
+                      : const Color(0xFFFFE082),
+                ),
+                onPressed: _nextTrack == null ? null : () => _openTrack(_nextTrack!),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _royalActionIcon(
+    IconData icon,
+    String label, {
+    required Color color,
+    VoidCallback? onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 21, color: color),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              style: GoogleFonts.outfit(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: color.withValues(alpha: 0.9),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFullScrollLyricsView(List<SyncedLyricLine> lines, double posSec) {
+    int activeIdx = -1;
+    for (int i = 0; i < lines.length; i++) {
+      if (posSec >= lines[i].startSec && posSec < lines[i].endSec) {
+        activeIdx = i;
+        break;
+      }
+    }
+    if (activeIdx == -1 && lines.isNotEmpty && posSec >= lines.last.startSec) {
+      activeIdx = lines.length - 1;
+    }
+
+    if (activeIdx >= 0 && activeIdx != _lastAutoScrolledLyricIndex) {
+      _lastAutoScrolledLyricIndex = activeIdx;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final ctx = _activeLyricLineKey.currentContext;
+        if (ctx != null) {
+          Scrollable.ensureVisible(
+            ctx,
+            duration: const Duration(milliseconds: 420),
+            curve: Curves.easeOutCubic,
+            alignment: 0.38,
+          );
+        }
+      });
+    }
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12),
+      padding: const EdgeInsets.all(6),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(24),
+        gradient: const LinearGradient(
+          colors: [Color(0xFF5D2F10), Color(0xFF83481D), Color(0xFF472009)],
+        ),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: Container(
+          decoration: const BoxDecoration(
+            gradient: RadialGradient(
+              center: Alignment(0, -0.3),
+              radius: 1.3,
+              colors: [
+                Color(0xFFFDF0B8),
+                Color(0xFFF4CE72),
+                Color(0xFFE09F36),
+              ],
+            ),
+          ),
+          child: lines.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      _lyricsText,
+                      textAlign: TextAlign.center,
+                      style: GoogleFonts.notoSerifDevanagari(
+                        fontSize: 16,
+                        height: 1.8,
+                        fontWeight: FontWeight.w600,
+                        color: const Color(0xFF3E1804),
+                      ),
+                    ),
+                  ),
+                )
+              : SingleChildScrollView(
+                  controller: _lyricsScrollController,
+                  physics: const BouncingScrollPhysics(),
+                  padding: const EdgeInsets.fromLTRB(18, 22, 18, 80),
+                  child: Column(
+                    children: List.generate(lines.length, (idx) {
+                      final line = lines[idx];
+                      double lineProgress = 0.0;
+                      if (posSec >= line.endSec) {
+                        lineProgress = 1.0;
+                      } else if (posSec > line.startSec) {
+                        final span = math.max(0.5, line.endSec - line.startSec);
+                        lineProgress = ((posSec - line.startSec) / span).clamp(0.0, 1.0);
+                      }
+                      final isActive = idx == activeIdx;
+
+                      return GestureDetector(
+                        onTap: () => _seekToSecond(line.startSec),
+                        child: AnimatedContainer(
+                          key: isActive ? _activeLyricLineKey : null,
+                          duration: const Duration(milliseconds: 220),
+                          width: double.infinity,
+                          margin: const EdgeInsets.symmetric(vertical: 4),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: isActive ? 8 : 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isActive
+                                ? const Color(0xFFFFF8DC).withValues(alpha: 0.55)
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(12),
+                            border: isActive
+                                ? Border.all(
+                                    color: const Color(0xFF8C4A08).withValues(alpha: 0.35),
+                                  )
+                                : null,
+                          ),
+                          child: Column(
+                            children: [
+                              KaraokeWipeText(
+                                text: line.primaryText,
+                                progress: lineProgress,
+                                style: GoogleFonts.notoSerifDevanagari(
+                                  fontSize: isActive ? 18.5 : 16,
+                                  fontWeight: isActive ? FontWeight.w800 : FontWeight.w700,
+                                  height: 1.45,
+                                ),
+                              ),
+                              if (line.secondaryText.isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                KaraokeWipeText(
+                                  text: line.secondaryText.toUpperCase(),
+                                  progress: lineProgress,
+                                  style: GoogleFonts.outfit(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.4,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUpNextRoyalView() {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(24),
+        color: const Color(0xFF1F0C04).withValues(alpha: 0.80),
+        border: Border.all(
+          color: const Color(0xFFD4AF37).withValues(alpha: 0.30),
+        ),
+      ),
+      child: ListView(
+        physics: const BouncingScrollPhysics(),
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'Up Next',
+                style: GoogleFonts.outfit(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: const Color(0xFFFFE082),
+                ),
+              ),
+              Row(
+                children: [
+                  Text(
+                    'Autoplay',
+                    style: GoogleFonts.outfit(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: const Color(0xFFFFE082).withValues(alpha: 0.75),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Switch(
+                    value: _autoplay,
+                    activeThumbColor: Colors.white,
+                    activeTrackColor: const Color(0xFFF59E0B),
+                    onChanged: (v) => setState(() => _autoplay = v),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (_upNext.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 32),
+              child: Text(
+                'No upcoming bhajans in queue.',
+                textAlign: TextAlign.center,
+                style: GoogleFonts.outfit(
+                  fontSize: 14,
+                  color: const Color(0xFFFFE082).withValues(alpha: 0.65),
+                ),
+              ),
+            )
+          else
+            ..._upNext.map(
+              (track) => ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                leading: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: _buildTrackImage(track.imagePath),
+                  ),
+                ),
+                title: Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.outfit(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white,
+                  ),
+                ),
+                subtitle: Text(
+                  track.singer,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.outfit(
+                    fontSize: 12,
+                    color: const Color(0xFFFFE082).withValues(alpha: 0.7),
+                  ),
+                ),
+                trailing: const Icon(
+                  Icons.play_circle_fill_rounded,
+                  color: Color(0xFFF59E0B),
+                  size: 30,
+                ),
+                onTap: () => _openTrack(track),
+              ),
+            ),
         ],
       ),
     );
@@ -1099,6 +1676,7 @@ class _BhajanNowPlayingScreenState extends State<BhajanNowPlayingScreen> with Si
 enum _NowPlayingView {
   player,
   lyrics,
+  upNext,
 }
 
 class _BhajanBackButton extends StatelessWidget {

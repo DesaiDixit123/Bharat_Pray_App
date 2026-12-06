@@ -19,6 +19,7 @@ import '../../services/tts_service.dart';
 import '../../services/user_verse_recording_service.dart';
 import '../../widgets/granth/granth_voice_selector_sheet.dart';
 import '../../widgets/granth/record_verse_voice_sheet.dart';
+import '../../widgets/granth/dharmik_page_ornament.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -92,11 +93,13 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
   // Audio Playback
   final AudioPlayer _audioPlayer = AudioPlayer();
   final AudioPlayer _verseAudioPlayer = AudioPlayer();
+  final AudioPlayer _templeAmbiencePlayer = AudioPlayer();
+  bool _ambienceEnabled = true;
   final TtsService _ttsService = TtsService();
   bool _isPlaying = false;
   String? _audioUrl;
   bool _isLoadingAudio = false;
-  double _speedMultiplier = 1.0;
+  double _speedMultiplier = 1.0; // Natural 1.0x speed for authentic recorded recitation
   int _readingSpeedMs = 800;
 
   // TTS engine
@@ -121,7 +124,7 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
   bool _isPageCompleted = false;
 
   StreamSubscription? _completeSub;
-  bool _isFullScreen = false;
+  bool _isFullScreen = true; // Full-screen royal Dharmik manuscript by default
 
   // My Voice Recording
   final UserVerseRecordingService _userRecordingService =
@@ -216,6 +219,52 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
     );
   }
 
+  /// Splits a multi-verse page into interleaved (Shloka, Bhavarth) pairs using ॥ N ॥ markers
+  /// so Shloka 1 → Bhavarth 1 → Shloka 2 → Bhavarth 2 matches the exact spoken recitation order.
+  static List<(String, String)> _splitInterleavedPairs(
+    String sanskrit,
+    String hindi,
+  ) {
+    if (sanskrit.isEmpty || hindi.isEmpty) return const [];
+    final markerRe = RegExp(r'॥\s*[०-९0-9]+\s*॥');
+
+    List<String> splitByMarker(String text) {
+      final matches = markerRe.allMatches(text).toList();
+      if (matches.length < 2) return const [];
+      final out = <String>[];
+      int start = 0;
+      for (final m in matches) {
+        final seg = text.substring(start, m.end).trim();
+        if (seg.isNotEmpty) out.add(seg);
+        start = m.end;
+      }
+      final tail = text.substring(start).trim();
+      if (tail.isNotEmpty) {
+        if (out.isNotEmpty) {
+          out[out.length - 1] = '${out.last}\n$tail';
+        } else {
+          out.add(tail);
+        }
+      }
+      return out;
+    }
+
+    final sList = splitByMarker(sanskrit);
+    final hList = splitByMarker(hindi);
+    if (sList.length < 2 || hList.length < 2) return const [];
+
+    final count = math.max(sList.length, hList.length);
+    final pairs = <(String, String)>[];
+    for (int i = 0; i < count; i++) {
+      final s = i < sList.length ? sList[i] : '';
+      final h = i < hList.length ? hList[i] : '';
+      if (s.isNotEmpty || h.isNotEmpty) {
+        pairs.add((s, h));
+      }
+    }
+    return pairs;
+  }
+
   /// Builds structured sections with word tokens and calibrated pause durations for a verse.
   static List<_VerseSection> _buildVerseSections(
     Map<String, String> verse,
@@ -237,12 +286,25 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
       }
     }
 
-    final rawList = [
-      ('sanskrit', sanskrit, 'hi-IN'),
-      // transliteration intentionally skipped — not read aloud
-      ('hindi', rawHindi, 'hi-IN'),
-      ('english', rawEnglish, 'en-IN'),
-    ];
+    final interleavedPairs = _splitInterleavedPairs(sanskrit, rawHindi);
+    final List<(String, String, String)> rawList;
+    if (interleavedPairs.isNotEmpty) {
+      rawList = <(String, String, String)>[];
+      for (int i = 0; i < interleavedPairs.length; i++) {
+        if (interleavedPairs[i].$1.isNotEmpty) {
+          rawList.add(('pair_${i}_s', interleavedPairs[i].$1, 'hi-IN'));
+        }
+        if (interleavedPairs[i].$2.isNotEmpty) {
+          rawList.add(('pair_${i}_b', interleavedPairs[i].$2, 'hi-IN'));
+        }
+      }
+    } else {
+      rawList = [
+        ('sanskrit', sanskrit, 'hi-IN'),
+        // transliteration & english intentionally hidden — devotional Sanskrit/Awadhi + Hindi Bhavarth only
+        ('hindi', rawHindi, 'hi-IN'),
+      ];
+    }
 
     final nativeRate = Platform.isAndroid
         ? (calibratedRate * 2.0)
@@ -953,7 +1015,7 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
   }
 
   /// Start playback for the current page
-  Future<void> _startWordTimer() async {
+  Future<void> _startWordTimer({bool forceSeekToPageStart = false}) async {
     _wordTimer?.cancel();
     _paceTicker?.cancel();
     _transitionTimer?.cancel();
@@ -962,6 +1024,330 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
 
     final vi = _currentPage - 1;
     if (vi < 0 || vi >= _verses.length) return;
+
+    // 1. Per-page synced MP3 (created by AI Auto-Import from YouTube/MP3)
+    // Plays THIS exact page's audio clip, highlights lines smoothly across its duration,
+    // and automatically turns to the next page as soon as this page's clip finishes!
+    final pageAudioUrl = (_verses[vi]['audioUrl'] ?? '').trim();
+    if (pageAudioUrl.isNotEmpty) {
+      _stopTempleAmbience();
+      _tts.stop();
+      if (_audioPlayer.state == PlayerState.playing) {
+        _audioPlayer.pause();
+      }
+      _activeVerseSections = _buildVerseSections(
+        _verses[vi],
+        _calibratedSpeechRate,
+      );
+      _currentSectionIndex = 0;
+      _currentLocalWord = 0;
+      if (mounted && _activeVerseSections.isNotEmpty) {
+        setState(() {
+          _activeSection = _activeVerseSections.first.section;
+        });
+      }
+
+      final int session = ++_speechLoopSession;
+      try {
+        await _verseAudioPlayer.stop();
+        await _verseAudioPlayer.setVolume(1.0);
+        await _verseAudioPlayer.setPlaybackRate(_speedMultiplier.clamp(0.5, 2.0)).catchError((_) {});
+        final completionFuture = _verseAudioPlayer.onPlayerComplete.first;
+        await _verseAudioPlayer.play(UrlSource(pageAudioUrl));
+
+        // Fetch clip duration to pace line-by-line visual highlight smoothly
+        Duration? clipDur = await _verseAudioPlayer.getDuration();
+        if (clipDur == null || clipDur.inMilliseconds < 500) {
+          await Future.delayed(const Duration(milliseconds: 350));
+          clipDur = await _verseAudioPlayer.getDuration();
+        }
+        if (session != _speechLoopSession || !mounted || !_isPlaying) return;
+
+        int totalWords = 0;
+        for (final sec in _activeVerseSections) {
+          totalWords += sec.words.length;
+        }
+        final int durMs = (clipDur != null && clipDur.inMilliseconds >= 1000)
+            ? clipDur.inMilliseconds
+            : math.max(8000, totalWords * 450);
+        final int perWordMs = totalWords > 0
+            ? ((durMs * 0.92) / totalWords).round().clamp(160, 1400)
+            : _readingSpeedMs;
+
+        _wordTimer?.cancel();
+        if (_activeVerseSections.isNotEmpty) {
+          _wordTimer = Timer.periodic(Duration(milliseconds: perWordMs), (t) {
+            if (session != _speechLoopSession || !mounted || !_isPlaying || _isAutoTurning) {
+              t.cancel();
+              return;
+            }
+            if (_currentSectionIndex >= _activeVerseSections.length) {
+              t.cancel();
+              return;
+            }
+            final sec = _activeVerseSections[_currentSectionIndex];
+            if (_currentLocalWord < sec.words.length - 1) {
+              setState(() {
+                _activeSection = sec.section;
+                _currentLocalWord++;
+              });
+            } else if (_currentSectionIndex + 1 < _activeVerseSections.length) {
+              setState(() {
+                _currentSectionIndex++;
+                _activeSection = _activeVerseSections[_currentSectionIndex].section;
+                _currentLocalWord = 0;
+              });
+            } else {
+              t.cancel();
+            }
+          });
+        }
+
+        // Wait for this page's MP3 to finish, then auto-turn to the next page
+        completionFuture.then((_) {
+          if (session == _speechLoopSession && mounted && _isPlaying && !_isAutoTurning) {
+            _wordTimer?.cancel();
+            _handlePageComplete();
+          }
+        });
+        return;
+      } catch (e) {
+        debugPrint('[GranthReader] Per-page MP3 play error: $e');
+        if (session == _speechLoopSession && mounted && _isPlaying) {
+          _startWordTimerFallback();
+        }
+        return;
+      }
+    }
+
+    // 2. Chapter-level recorded audio (e.g. 13-hour Bal Kaand MP3/M4A with per-page audioStartSec/audioEndSec):
+    // Seeks to this page's timestamp, locks line-by-line golden highlight directly to live audio position,
+    // and auto-turns to the next page right when audioEndSec is reached!
+    if (_audioUrl != null && _audioUrl!.isNotEmpty) {
+      _stopTempleAmbience();
+      _tts.stop();
+      final double startSec =
+          double.tryParse(_verses[vi]['audioStartSec'] ?? '') ?? -1.0;
+      final double endSec =
+          double.tryParse(_verses[vi]['audioEndSec'] ?? '') ?? -1.0;
+      final int session = ++_speechLoopSession;
+
+      bool didResumeMidPage = false;
+      try {
+        final bool wasPaused = _audioPlayer.state == PlayerState.paused;
+        if (wasPaused) {
+          await _audioPlayer.resume();
+        } else if (_audioPlayer.state != PlayerState.playing) {
+          await _audioPlayer.setVolume(1.0);
+          await _audioPlayer.play(UrlSource(_audioUrl!));
+        }
+        await _audioPlayer
+            .setPlaybackRate(_speedMultiplier.clamp(0.5, 2.0))
+            .catchError((_) {});
+
+        if (startSec >= 0) {
+          final curPos = await _audioPlayer.getCurrentPosition();
+          final curSec = (curPos?.inMilliseconds ?? -99999) / 1000.0;
+          final bool isInsideCurrentPage =
+              !forceSeekToPageStart &&
+              endSec > startSec &&
+              curSec >= (startSec - 0.5) &&
+              curSec < (endSec - 0.5);
+          if (wasPaused && isInsideCurrentPage) {
+            // Resuming right where the user paused on this same page — do NOT seek back to start!
+            didResumeMidPage = true;
+          } else if (forceSeekToPageStart || !isInsideCurrentPage) {
+            await _audioPlayer.seek(
+              Duration(milliseconds: (startSec * 1000).round()),
+            );
+            // Give ExoPlayer/AVPlayer a brief moment to settle at the new seek position
+            await Future.delayed(const Duration(milliseconds: 180));
+            if (_audioPlayer.state != PlayerState.playing && _isPlaying) {
+              await _audioPlayer.resume();
+            }
+          } else {
+            didResumeMidPage = true;
+          }
+        }
+      } catch (e) {
+        debugPrint('[GranthReader] Chapter audio play/seek error: $e');
+      }
+
+      if (session != _speechLoopSession || !mounted || !_isPlaying) return;
+
+      if (startSec >= 0 && endSec > startSec) {
+        _activeVerseSections = _buildVerseSections(
+          _verses[vi],
+          _calibratedSpeechRate,
+        );
+        if (!didResumeMidPage) {
+          _currentSectionIndex = 0;
+          _currentLocalWord = 0;
+          if (mounted && _activeVerseSections.isNotEmpty) {
+            setState(() {
+              _activeSection = _activeVerseSections.first.section;
+            });
+          }
+        }
+
+        // Optional exact per-section timestamps [[startSec, endSec], ...] measured from audio
+        List<List<double>>? exactSecTimings;
+        final rawTimings = (_verses[vi]['sectionTimings'] ?? '').trim();
+        if (rawTimings.isNotEmpty) {
+          try {
+            final decoded = jsonDecode(rawTimings);
+            if (decoded is List && decoded.length == _activeVerseSections.length) {
+              exactSecTimings = decoded
+                  .map<List<double>>((e) => [
+                        ((e as List)[0] as num).toDouble(),
+                        (e[1] as num).toDouble(),
+                      ])
+                  .toList();
+            }
+          } catch (_) {}
+        }
+
+        // Precompute per-section phonetic word cumulative weights for smooth word-by-word sync
+        final List<List<double>> perSecWordWeights = [];
+        final List<double> perSecTotalWeights = [];
+        for (int sIdx = 0; sIdx < _activeVerseSections.length; sIdx++) {
+          final sec = _activeVerseSections[sIdx];
+          final List<double> cum = [];
+          double acc = 0.0;
+          for (int wIdx = 0; wIdx < sec.words.length; wIdx++) {
+            final word = sec.words[wIdx];
+            double w = _computePhoneticDurationMs(word, sec.langCode, 1.0).toDouble();
+            if (word.contains('॥')) {
+              w += 650.0;
+            } else if (word.contains('।')) {
+              w += 350.0;
+            }
+            acc += w;
+            cum.add(acc);
+          }
+          perSecWordWeights.add(cum);
+          perSecTotalWeights.add(math.max(1.0, acc));
+        }
+
+        final double spanSec = math.max(1.0, endSec - startSec);
+
+        // Fallback cumulative melodic/phonetic weight across entire page when exact sectionTimings not set
+        final List<({int secIdx, int localIdx, double cumWeight})> wordTimeline = [];
+        double totalWeight = 0.0;
+        if (exactSecTimings == null) {
+          for (int sIdx = 0; sIdx < _activeVerseSections.length; sIdx++) {
+            final sec = _activeVerseSections[sIdx];
+            final bool isSungVerse =
+                sec.section == 'sanskrit' || sec.section.endsWith('_s');
+            final double secMult = isSungVerse ? 2.6 : 1.0;
+            for (int wIdx = 0; wIdx < sec.words.length; wIdx++) {
+              final word = sec.words[wIdx];
+              final int phoneticMs = _computePhoneticDurationMs(
+                word,
+                sec.langCode,
+                1.0,
+              );
+              double w = phoneticMs * secMult;
+              if (word.contains('॥')) {
+                w += isSungVerse ? 2200.0 : 900.0;
+              } else if (word.contains('।')) {
+                w += isSungVerse ? 900.0 : 450.0;
+              }
+              totalWeight += w;
+              wordTimeline.add((
+                secIdx: sIdx,
+                localIdx: wIdx,
+                cumWeight: totalWeight,
+              ));
+            }
+            totalWeight += isSungVerse ? 1500.0 : 1000.0;
+          }
+        }
+
+        _wordTimer?.cancel();
+        _wordTimer = Timer.periodic(const Duration(milliseconds: 160), (t) async {
+          if (session != _speechLoopSession || !mounted || !_isPlaying || _isAutoTurning) {
+            t.cancel();
+            return;
+          }
+          final pos = await _audioPlayer.getCurrentPosition();
+          if (pos == null || session != _speechLoopSession || !mounted || !_isPlaying) {
+            return;
+          }
+          final double posSec = pos.inMilliseconds / 1000.0;
+          if (posSec >= endSec - 0.15) {
+            t.cancel();
+            _handlePageComplete();
+            return;
+          }
+
+          int hitSecIdx = _currentSectionIndex;
+          int hitLocalIdx = _currentLocalWord;
+
+          if (exactSecTimings != null) {
+            // Exact section-locked sync: NEVER jumps to Bhavarth until exact Bhavarth startSec!
+            int matchedSec = 0;
+            for (int i = 0; i < exactSecTimings.length; i++) {
+              if (posSec >= exactSecTimings[i][0]) {
+                matchedSec = i;
+              } else {
+                break;
+              }
+            }
+            hitSecIdx = matchedSec;
+            final double sStart = exactSecTimings[matchedSec][0];
+            final double sEnd = exactSecTimings[matchedSec][1];
+            final double sSpan = math.max(0.5, sEnd - sStart);
+            final double localRatio = ((posSec - sStart) / sSpan).clamp(0.0, 0.9999);
+            final cum = perSecWordWeights[matchedSec];
+            final targetW = localRatio * perSecTotalWeights[matchedSec];
+            int lo = 0;
+            int hi = math.max(0, cum.length - 1);
+            while (lo < hi) {
+              final mid = (lo + hi) >> 1;
+              if (cum[mid] < targetW) {
+                lo = mid + 1;
+              } else {
+                hi = mid;
+              }
+            }
+            hitLocalIdx = lo;
+          } else if (wordTimeline.isNotEmpty && totalWeight > 0) {
+            final double ratio = ((posSec - startSec) / spanSec).clamp(0.0, 0.9999);
+            final double targetW = ratio * totalWeight;
+            int lo = 0;
+            int hi = wordTimeline.length - 1;
+            while (lo < hi) {
+              final mid = (lo + hi) >> 1;
+              if (wordTimeline[mid].cumWeight < targetW) {
+                lo = mid + 1;
+              } else {
+                hi = mid;
+              }
+            }
+            hitSecIdx = wordTimeline[lo].secIdx;
+            hitLocalIdx = wordTimeline[lo].localIdx;
+          }
+
+          if (hitSecIdx < _activeVerseSections.length &&
+              (hitSecIdx != _currentSectionIndex ||
+                  hitLocalIdx != _currentLocalWord ||
+                  _activeSection != _activeVerseSections[hitSecIdx].section)) {
+            if (mounted) {
+              setState(() {
+                _currentSectionIndex = hitSecIdx;
+                _currentLocalWord = hitLocalIdx;
+                _activeSection = _activeVerseSections[hitSecIdx].section;
+              });
+            }
+          }
+        });
+        return;
+      }
+
+      _startWordTimerFallback();
+      return;
+    }
 
     if (!_ttsInitialized) {
       _startWordTimerFallback();
@@ -1064,6 +1450,7 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
           _isAutoTurning = false;
 
           if (_isPlaying) {
+            _activeVerseSections = [];
             setState(() {
               _currentPage = nextPage;
               _targetPage = nextPage;
@@ -1089,6 +1476,7 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
         });
 
         if (_audioUrl != null) _audioPlayer.stop();
+        _stopTempleAmbience();
       } else {
         setState(() {
           _isPlaying = false;
@@ -1098,6 +1486,22 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
         });
       }
     });
+  }
+
+  Future<void> _startTempleAmbience() async {
+    if (!_ambienceEnabled) return;
+    try {
+      await _templeAmbiencePlayer.setReleaseMode(ReleaseMode.loop);
+      await _templeAmbiencePlayer.setVolume(0.13);
+      await _templeAmbiencePlayer.setPlaybackRate(0.85).catchError((_) {});
+      await _templeAmbiencePlayer.play(AssetSource('audio/ram_mandir_dhun.wav'));
+    } catch (_) {}
+  }
+
+  Future<void> _stopTempleAmbience() async {
+    try {
+      await _templeAmbiencePlayer.pause();
+    } catch (_) {}
   }
 
   void _toggleAutoRead() {
@@ -1110,6 +1514,7 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
       _wordTimer?.cancel();
       _verseAudioPlayer.stop();
       _tts.stop();
+      _stopTempleAmbience();
       if (_audioUrl != null) _audioPlayer.pause();
 
       setState(() {
@@ -1117,6 +1522,10 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
         _isPageCompleted = false;
       });
     } else {
+      final hasAnyPageAudio = _verses.any((v) => (v['audioUrl'] ?? '').trim().isNotEmpty);
+      if ((_audioUrl == null || _audioUrl!.isEmpty) && !hasAnyPageAudio) {
+        _startTempleAmbience();
+      }
       final totalPages = _verses.length + 2;
 
       if (_currentPage == 0) {
@@ -1159,7 +1568,13 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
           _isPageCompleted = false;
         });
 
-        if (_activeVerseSections.isNotEmpty &&
+        final curPageAudio = (_currentPage >= 1 && _currentPage - 1 < _verses.length)
+            ? (_verses[_currentPage - 1]['audioUrl'] ?? '').trim()
+            : '';
+
+        if (curPageAudio.isNotEmpty || (_audioUrl != null && _audioUrl!.isNotEmpty)) {
+          _startWordTimer();
+        } else if (_activeVerseSections.isNotEmpty &&
             _currentSectionIndex < _activeVerseSections.length) {
           _speakCurrentSection();
         } else {
@@ -1230,11 +1645,23 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
     if (_isPlaying) {
       if (newPage >= 1 && newPage <= _verses.length) {
         _tts.stop();
-        _startWordTimer();
+        _startWordTimer(forceSeekToPageStart: true);
       } else {
         _tts.stop();
         if (_audioUrl != null) _audioPlayer.pause();
         setState(() => _isPlaying = false);
+      }
+    } else if (_audioUrl != null &&
+        _audioUrl!.isNotEmpty &&
+        newPage >= 1 &&
+        newPage <= _verses.length) {
+      // Even when paused, pre-seek to the newly opened page's start timestamp
+      final double nextStart =
+          double.tryParse(_verses[newPage - 1]['audioStartSec'] ?? '') ?? -1.0;
+      if (nextStart >= 0 && _audioPlayer.state == PlayerState.paused) {
+        _audioPlayer
+            .seek(Duration(milliseconds: (nextStart * 1000).round()))
+            .catchError((_) {});
       }
     }
   }
@@ -1303,6 +1730,8 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
     _wordTimer?.cancel();
     _verseAudioPlayer.stop();
     _verseAudioPlayer.dispose();
+    _templeAmbiencePlayer.stop();
+    _templeAmbiencePlayer.dispose();
     _tts.stop();
     _completeSub?.cancel();
     _audioPlayer.dispose();
@@ -1372,6 +1801,27 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
                           .toString()
                           .trim();
 
+                  final rawAudio =
+                      (sMap['audioUrl'] ?? pageMap['audioUrl'] ?? '')
+                          .toString()
+                          .trim();
+                  final resolvedAudio = rawAudio.isNotEmpty
+                      ? ApiService.resolveImageUrl(rawAudio)
+                      : '';
+                  final audioStartSec =
+                      (sMap['audioStartSec'] ?? pageMap['audioStartSec'] ?? '')
+                          .toString()
+                          .trim();
+                  final audioEndSec =
+                      (sMap['audioEndSec'] ?? pageMap['audioEndSec'] ?? '')
+                          .toString()
+                          .trim();
+                  final rawSecTimings =
+                      sMap['sectionTimings'] ?? pageMap['sectionTimings'];
+                  final sectionTimingsJson = rawSecTimings is List
+                      ? jsonEncode(rawSecTimings)
+                      : (rawSecTimings ?? '').toString().trim();
+
                   if (sanskrit.isNotEmpty ||
                       english.isNotEmpty ||
                       hindi.isNotEmpty) {
@@ -1380,6 +1830,10 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
                       'transliteration': transliteration,
                       'english': english,
                       'hindi': hindi,
+                      'audioUrl': resolvedAudio,
+                      'audioStartSec': audioStartSec,
+                      'audioEndSec': audioEndSec,
+                      'sectionTimings': sectionTimingsJson,
                     });
                   }
                 }
@@ -1415,6 +1869,19 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
                       .toString()
                       .trim();
 
+              final rawAudio = (pageMap['audioUrl'] ?? '').toString().trim();
+              final resolvedAudio = rawAudio.isNotEmpty
+                  ? ApiService.resolveImageUrl(rawAudio)
+                  : '';
+              final audioStartSec =
+                  (pageMap['audioStartSec'] ?? '').toString().trim();
+              final audioEndSec =
+                  (pageMap['audioEndSec'] ?? '').toString().trim();
+              final rawSecTimings = pageMap['sectionTimings'];
+              final sectionTimingsJson = rawSecTimings is List
+                  ? jsonEncode(rawSecTimings)
+                  : (rawSecTimings ?? '').toString().trim();
+
               if (sanskrit.isNotEmpty ||
                   english.isNotEmpty ||
                   hindi.isNotEmpty) {
@@ -1429,6 +1896,10 @@ class _GranthChapterReaderScreenState extends State<GranthChapterReaderScreen> {
                   'transliteration': transliteration,
                   'english': english,
                   'hindi': hindi,
+                  'audioUrl': resolvedAudio,
+                  'audioStartSec': audioStartSec,
+                  'audioEndSec': audioEndSec,
+                  'sectionTimings': sectionTimingsJson,
                 });
               }
             }
@@ -5098,45 +5569,48 @@ class _VersePageState extends State<_VersePage> {
 
   final GlobalKey _englishKey = GlobalKey();
 
+  final GlobalKey _activeLineKey = GlobalKey();
+
+  DateTime _lastAutoScrollAt = DateTime.fromMillisecondsSinceEpoch(0);
+
   @override
   void didUpdateWidget(covariant _VersePage oldWidget) {
     super.didUpdateWidget(oldWidget);
 
-    if (widget.activeSection != oldWidget.activeSection) {
-      if (widget.activeSection == 'sanskrit' ||
-          widget.activeSection == 'transliteration') {
+    final bool sectionChanged = widget.activeSection != oldWidget.activeSection;
+    final bool wordChanged =
+        widget.activeLocalWordIndex != oldWidget.activeLocalWordIndex;
+
+    if ((sectionChanged || wordChanged) &&
+        widget.activeSection.isNotEmpty &&
+        !widget.isPageCompleted) {
+      if ((widget.activeSection == 'sanskrit' ||
+              widget.activeSection == 'pair_0_s') &&
+          widget.activeLocalWordIndex <= 0 &&
+          sectionChanged) {
         if (_scrollController.hasClients) {
           _scrollController.animateTo(
             0.0,
             duration: const Duration(milliseconds: 350),
-            curve: Curves.easeInOut,
+            curve: Curves.easeOutCubic,
           );
         }
-      } else if (widget.activeSection == 'hindi') {
+        return;
+      }
+
+      final now = DateTime.now();
+      if (sectionChanged ||
+          now.difference(_lastAutoScrollAt).inMilliseconds >= 350) {
+        _lastAutoScrollAt = now;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (_hindiKey.currentContext != null) {
+          if (!mounted) return;
+          final ctx = _activeLineKey.currentContext;
+          if (ctx != null) {
             Scrollable.ensureVisible(
-              _hindiKey.currentContext!,
-
-              duration: const Duration(milliseconds: 400),
-
-              curve: Curves.easeInOut,
-
-              alignment: 0.15,
-            );
-          }
-        });
-      } else if (widget.activeSection == 'english') {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (_englishKey.currentContext != null) {
-            Scrollable.ensureVisible(
-              _englishKey.currentContext!,
-
-              duration: const Duration(milliseconds: 400),
-
-              curve: Curves.easeInOut,
-
-              alignment: 0.15,
+              ctx,
+              duration: const Duration(milliseconds: 420),
+              curve: Curves.easeOutCubic,
+              alignment: 0.36,
             );
           }
         });
@@ -5151,10 +5625,10 @@ class _VersePageState extends State<_VersePage> {
     super.dispose();
   }
 
-  /// Builds rich text that highlights purely the text itself without any background box or container.
-
-  /// Also marks already-read words in a warm sacred tone and fully highlights all text when the page is completed.
-
+  /// Builds line-by-line synchronized reading text:
+  /// - Each line is rendered individually so the currently recited line gets a warm
+  ///   illuminated golden-saffron highlight bar ("one by one line read")!
+  /// - Inside the active line, the exact spoken word glows in vibrant saffron.
   Widget _buildKaraokeText(
     String text,
     TextStyle baseStyle,
@@ -5162,114 +5636,173 @@ class _VersePageState extends State<_VersePage> {
   ) {
     if (text.isEmpty) return const SizedBox.shrink();
 
-    final matches = _GranthChapterReaderScreenState.granthWordPattern
-        .allMatches(text)
+    final rawLines = text
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
         .toList();
-
-    if (matches.isEmpty) {
+    if (rawLines.isEmpty) {
       return Text(text, textAlign: TextAlign.center, style: baseStyle);
     }
 
     final isSectionActive = (widget.activeSection == sectionName);
-
     final isPageComplete = widget.isPageCompleted;
+    int sectionRank(String name) {
+      if (name.startsWith('pair_')) {
+        final parts = name.split('_');
+        if (parts.length == 3) {
+          final idx = int.tryParse(parts[1]) ?? -1;
+          if (idx >= 0) return idx * 2 + (parts[2] == 'b' ? 1 : 0);
+        }
+      }
+      const sectionOrder = ['sanskrit', 'transliteration', 'hindi', 'english'];
+      return sectionOrder.indexOf(name);
+    }
 
-    const sectionOrder = ['sanskrit', 'transliteration', 'hindi', 'english'];
-
-    final currentSectionIdx = sectionOrder.indexOf(widget.activeSection);
-
-    final thisSectionIdx = sectionOrder.indexOf(sectionName);
-
+    final currentSectionIdx = sectionRank(widget.activeSection);
+    final thisSectionIdx = sectionRank(sectionName);
     final bool isPastSection =
         currentSectionIdx > thisSectionIdx && currentSectionIdx != -1;
 
-    // If section hasn't started and page is not completed, render base style
+    int globalWordCursor = 0;
+    final List<Widget> lineWidgets = [];
 
-    if (!isSectionActive && !isPastSection && !isPageComplete) {
-      return Text(text, textAlign: TextAlign.center, style: baseStyle);
-    }
+    for (int lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+      final lineText = rawLines[lineIdx];
+      final lineMatches = _GranthChapterReaderScreenState.granthWordPattern
+          .allMatches(lineText)
+          .toList();
+      final int lineStartWord = globalWordCursor;
+      final int lineEndWord = globalWordCursor + lineMatches.length - 1;
 
-    final spans = <InlineSpan>[];
+      final bool isLineActive = isSectionActive &&
+          !isPageComplete &&
+          widget.activeLocalWordIndex >= lineStartWord &&
+          widget.activeLocalWordIndex <= lineEndWord;
 
-    int lastIndex = 0;
-
-    for (int i = 0; i < matches.length; i++) {
-      final m = matches[i];
-
-      // Delimiter before this word (spaces, newlines, dandas)
-
-      if (m.start > lastIndex) {
-        spans.add(
-          TextSpan(text: text.substring(lastIndex, m.start), style: baseStyle),
-        );
-      }
-
-      final wordStr = m.group(0)!;
-      final isCitation = _GranthChapterReaderScreenState.citationPattern
-          .hasMatch(wordStr);
-
-      final isHighlighted =
-          isSectionActive && (i == widget.activeLocalWordIndex) && !isCitation;
-
-      final isWordRead =
-          isPageComplete ||
+      final bool isLinePast = isPageComplete ||
           isPastSection ||
-          (isSectionActive && i < widget.activeLocalWordIndex);
+          (isSectionActive &&
+              widget.activeLocalWordIndex > lineEndWord &&
+              lineMatches.isNotEmpty);
 
-      if (isHighlighted) {
-        // Pure text highlight without background box - glowing sacred saffron
+      final spans = <InlineSpan>[];
+      int lastChar = 0;
 
-        spans.add(
-          TextSpan(
-            text: wordStr,
-
-            style: baseStyle.copyWith(
-              color: const Color(0xFFE65100), // Vibrant sacred saffron
-
-              fontWeight: FontWeight.w900,
-
-              shadows: [
-                Shadow(
-                  color: const Color(0xFFFF9800).withValues(alpha: 0.75),
-
-                  blurRadius: 8,
-                ),
-
-                Shadow(
-                  color: const Color(0xFFFFD54F).withValues(alpha: 0.6),
-
-                  blurRadius: 3,
-                ),
-              ],
+      for (int j = 0; j < lineMatches.length; j++) {
+        final m = lineMatches[j];
+        final int wordGlobalIdx = lineStartWord + j;
+        if (m.start > lastChar) {
+          spans.add(
+            TextSpan(
+              text: lineText.substring(lastChar, m.start),
+              style: baseStyle,
             ),
-          ),
-        );
-      } else if (isWordRead) {
-        // Completed/read word - warm sacred terracotta/amber tone
+          );
+        }
 
-        spans.add(
-          TextSpan(
-            text: wordStr,
+        final wordStr = m.group(0)!;
+        final isCitation = _GranthChapterReaderScreenState.citationPattern
+            .hasMatch(wordStr);
+        final isHighlighted = isSectionActive &&
+            (wordGlobalIdx == widget.activeLocalWordIndex) &&
+            !isCitation;
+        final isWordRead = isPageComplete ||
+            isPastSection ||
+            (isSectionActive && wordGlobalIdx < widget.activeLocalWordIndex);
 
-            style: baseStyle.copyWith(
-              color: const Color(0xFFA04000), // Rich warm amber text
-
-              fontWeight: FontWeight.w700,
+        if (isHighlighted) {
+          spans.add(
+            TextSpan(
+              text: wordStr,
+              style: baseStyle.copyWith(
+                color: const Color(0xFFD84315),
+                fontWeight: FontWeight.w900,
+                shadows: [
+                  Shadow(
+                    color: const Color(0xFFFF9800).withValues(alpha: 0.75),
+                    blurRadius: 8,
+                  ),
+                  Shadow(
+                    color: const Color(0xFFFFD54F).withValues(alpha: 0.65),
+                    blurRadius: 3,
+                  ),
+                ],
+              ),
             ),
-          ),
-        );
-      } else {
-        spans.add(TextSpan(text: wordStr, style: baseStyle));
+          );
+        } else if (isWordRead) {
+          spans.add(
+            TextSpan(
+              text: wordStr,
+              style: baseStyle.copyWith(
+                color: const Color(0xFF9A3412),
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          );
+        } else {
+          spans.add(TextSpan(text: wordStr, style: baseStyle));
+        }
+
+        lastChar = m.end;
       }
 
-      lastIndex = m.end;
+      if (lastChar < lineText.length) {
+        spans.add(
+          TextSpan(text: lineText.substring(lastChar), style: baseStyle),
+        );
+      }
+
+      globalWordCursor += lineMatches.length;
+
+      lineWidgets.add(
+        AnimatedContainer(
+          key: isLineActive ? _activeLineKey : null,
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOutCubic,
+          width: double.infinity,
+          margin: const EdgeInsets.symmetric(vertical: 3),
+          padding: EdgeInsets.symmetric(
+            horizontal: isLineActive ? 12 : 6,
+            vertical: isLineActive ? 6 : 2,
+          ),
+          decoration: BoxDecoration(
+            color: isLineActive
+                ? const Color(0xFFFFD54F).withValues(alpha: 0.28)
+                : (isLinePast
+                    ? const Color(0xFFFFF3E0).withValues(alpha: 0.35)
+                    : Colors.transparent),
+            borderRadius: BorderRadius.circular(10),
+            border: isLineActive
+                ? Border.all(
+                    color: const Color(0xFFFF8F00).withValues(alpha: 0.65),
+                    width: 1.2,
+                  )
+                : null,
+            boxShadow: isLineActive
+                ? [
+                    BoxShadow(
+                      color: const Color(0xFFFFB300).withValues(alpha: 0.22),
+                      blurRadius: 10,
+                      spreadRadius: 1,
+                    ),
+                  ]
+                : null,
+          ),
+          child: Text.rich(
+            TextSpan(children: spans),
+            textAlign: TextAlign.center,
+          ),
+        ),
+      );
     }
 
-    if (lastIndex < text.length) {
-      spans.add(TextSpan(text: text.substring(lastIndex), style: baseStyle));
-    }
-
-    return Text.rich(TextSpan(children: spans), textAlign: TextAlign.center);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: lineWidgets,
+    );
   }
 
   @override
@@ -5309,158 +5842,150 @@ class _VersePageState extends State<_VersePage> {
     );
 
     return Padding(
-      padding: const EdgeInsets.all(12),
-
+      padding: const EdgeInsets.all(8),
       child: Container(
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(6),
-
-          border: Border.all(
-            color: const Color(0xFFD4AF37).withValues(alpha: 0.45),
-            width: 1.2,
+          borderRadius: BorderRadius.circular(10),
+          gradient: const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              Color(0xFFFFFBF0),
+              Color(0xFFFDF3DC),
+              Color(0xFFF9E9C6),
+            ],
           ),
+          border: Border.all(
+            color: const Color(0xFFD4AF37).withValues(alpha: 0.75),
+            width: 1.6,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: const Color(0xFFB87324).withValues(alpha: 0.14),
+              blurRadius: 10,
+              spreadRadius: 1,
+            ),
+          ],
         ),
-
         child: Container(
+          margin: const EdgeInsets.all(3),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(4),
-
+            borderRadius: BorderRadius.circular(7),
             border: Border.all(
-              color: const Color(0xFFD4AF37).withValues(alpha: 0.22),
-              width: 0.8,
+              color: const Color(0xFFB87324).withValues(alpha: 0.35),
+              width: 0.9,
             ),
           ),
-
           child: Stack(
             children: [
+              // Sacred Dharmik Temple Toran, Corner Filigree & Lotus Mandala Watermark
+              const Positioned.fill(
+                child: IgnorePointer(
+                  child: CustomPaint(
+                    painter: DharmikPageOrnamentPainter(),
+                  ),
+                ),
+              ),
+
               // Main scrollable verse content
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-
+                padding: const EdgeInsets.symmetric(horizontal: 14),
                 child: LayoutBuilder(
                   builder: (context, constraints) => SingleChildScrollView(
                     controller: _scrollController,
-
                     physics: const BouncingScrollPhysics(),
-
                     padding: EdgeInsets.only(
-                      top: contentTopPadding,
-                      bottom: 24,
+                      top: contentTopPadding + 8,
+                      bottom: 26,
                     ),
-
                     child: ConstrainedBox(
                       constraints: BoxConstraints(
                         minHeight: math.max(
                           0,
-                          constraints.maxHeight - (contentTopPadding + 24),
+                          constraints.maxHeight - (contentTopPadding + 34),
                         ),
                       ),
-
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
-
                         crossAxisAlignment: CrossAxisAlignment.center,
-
                         children: [
+                          // Sacred Auspicious Top Mangalacharan Banner
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: [
+                                  const Color(0xFFFFE082).withValues(alpha: 0.32),
+                                  const Color(0xFFFFB74D).withValues(alpha: 0.22),
+                                  const Color(0xFFFFE082).withValues(alpha: 0.32),
+                                ],
+                              ),
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(
+                                color: const Color(0xFFD4AF37).withValues(alpha: 0.6),
+                                width: 0.9,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Text('🪔', style: TextStyle(fontSize: 13)),
+                                const SizedBox(width: 6),
+                                Text(
+                                  '॥ ॐ श्री गणेशाय नमः ॥',
+                                  style: GoogleFonts.notoSerifDevanagari(
+                                    fontSize: 12.5,
+                                    color: const Color(0xFF7C2D12),
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                const Text('🪔', style: TextStyle(fontSize: 13)),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+
+                          // Verse Number Pill with Sacred Lotus Emblem
                           Row(
                             mainAxisAlignment: MainAxisAlignment.center,
-
                             children: [
                               Text(
-                                '❖ ──── ',
+                                '🪷 ─── ',
                                 style: GoogleFonts.outfit(
                                   color: const Color(0xFFC59239),
-                                  fontSize: 10,
+                                  fontSize: 11,
                                 ),
                               ),
-
-                              Text(
-                                'ॐ',
-                                style: GoogleFonts.notoSerifDevanagari(
-                                  fontSize: 18,
-                                  color: const Color(0xFF5C1405),
-                                  fontWeight: FontWeight.bold,
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF7C2D12).withValues(alpha: 0.08),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(
+                                  'श्लोक / दोहा ${widget.verseIndex + 1}',
+                                  style: GoogleFonts.notoSerifDevanagari(
+                                    color: const Color(0xFF7C2D12),
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
                                 ),
                               ),
-
                               Text(
-                                ' ──── ❖',
+                                ' ─── 🪷',
                                 style: GoogleFonts.outfit(
                                   color: const Color(0xFFC59239),
-                                  fontSize: 10,
+                                  fontSize: 11,
                                 ),
                               ),
                             ],
-                          ),
-
-                          const SizedBox(height: 6),
-
-                          // Reading indicator pil/l — shows current active recitation section
-                          // if (!widget.isPageCompleted &&
-                          //     widget.activeLocalWordIndex >= 0)
-                          //   Container(
-                          //     margin: const EdgeInsets.only(bottom: 6),
-                          //
-                          //     padding: const EdgeInsets.symmetric(
-                          //       horizontal: 10,
-                          //       vertical: 3,
-                          //     ),
-                          //
-                          //     decoration: BoxDecoration(
-                          //       color: const Color(
-                          //         0xFFFF8C1A,
-                          //       ).withValues(alpha: 0.15),
-                          //
-                          //       border: Border.all(
-                          //         color: const Color(
-                          //           0xFFFF8C1A,
-                          //         ).withValues(alpha: 0.5),
-                          //         width: 0.8,
-                          //       ),
-                          //
-                          //       borderRadius: BorderRadius.circular(20),
-                          //     ),
-                          //
-                          //     child: Row(
-                          //       mainAxisSize: MainAxisSize.min,
-                          //
-                          //       children: [
-                          //         const Icon(
-                          //           Icons.auto_stories_rounded,
-                          //           size: 11,
-                          //           color: Color(0xFFD55F00),
-                          //         ),
-                          //
-                          //         const SizedBox(width: 5),
-                          //
-                          //         Text(
-                          //           widget.activeSection == 'sanskrit'
-                          //               ? 'श्लोक पाठ'
-                          //               : (widget.activeSection ==
-                          //                         'transliteration'
-                          //                     ? 'उच्चारण पाठ'
-                          //                     : (widget.activeSection == 'hindi'
-                          //                           ? 'भावार्थ पाठ'
-                          //                           : 'English Translation')),
-                          //
-                          //           style: GoogleFonts.outfit(
-                          //             fontSize: 10,
-                          //             color: const Color(0xFFD55F00),
-                          //             fontWeight: FontWeight.w600,
-                          //           ),
-                          //         ),
-                          //       ],
-                          //     ),
-                          //   ),
-
-                          Text(
-                            'Verse ${widget.verseIndex + 1}',
-
-                            style: GoogleFonts.outfit(
-                              color: const Color(0xFF8B6048),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w500,
-                            ),
                           ),
 
                           const SizedBox(height: 8),
@@ -5554,72 +6079,140 @@ class _VersePageState extends State<_VersePage> {
 
                           const SizedBox(height: 6),
 
-                          // ── Sanskrit Text ──
-                          if (sanskritText.isNotEmpty) ...[
-                            _buildKaraokeText(
-                              sanskritText,
+                          // ── Interleaved Shloka 1 → Bhavarth 1 → Shloka 2 → Bhavarth 2 (matches recitation audio) ──
+                          ...(() {
+                            final pairs = _GranthChapterReaderScreenState
+                                ._splitInterleavedPairs(sanskritText, rawHindi);
+                            final hindiStyle = GoogleFonts.notoSerifDevanagari(
+                              fontSize: 15.5,
+                              height: 1.7,
+                              color: bodyColor.withValues(alpha: 0.95),
+                              fontWeight: FontWeight.w500,
+                            );
+                            if (pairs.isNotEmpty) {
+                              return <Widget>[
+                                for (int pi = 0; pi < pairs.length; pi++) ...[
+                                  if (pairs[pi].$1.isNotEmpty)
+                                    Container(
+                                      width: double.infinity,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 12,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFFFF8E1)
+                                            .withValues(alpha: 0.78),
+                                        borderRadius: BorderRadius.circular(14),
+                                        border: Border.all(
+                                          color: const Color(0xFFD4AF37)
+                                              .withValues(alpha: 0.55),
+                                          width: 1.1,
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: const Color(0xFFD4AF37)
+                                                .withValues(alpha: 0.10),
+                                            blurRadius: 6,
+                                            offset: const Offset(0, 2),
+                                          ),
+                                        ],
+                                      ),
+                                      child: _buildKaraokeText(
+                                        pairs[pi].$1,
+                                        sanskritBaseStyle,
+                                        'pair_${pi}_s',
+                                      ),
+                                    ),
+                                  if (pairs[pi].$2.isNotEmpty) ...[
+                                    const SizedBox(height: 8),
+                                    _divider('भावार्थ', devanagari: true),
+                                    const SizedBox(height: 6),
+                                    _buildKaraokeText(
+                                      pairs[pi].$2,
+                                      hindiStyle,
+                                      'pair_${pi}_b',
+                                    ),
+                                  ],
+                                  SizedBox(
+                                    height: pi < pairs.length - 1 ? 18 : 12,
+                                  ),
+                                ],
+                              ];
+                            }
 
-                              sanskritBaseStyle,
+                            return <Widget>[
+                              if (sanskritText.isNotEmpty) ...[
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 14,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFFFF8E1)
+                                        .withValues(alpha: 0.72),
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: const Color(0xFFD4AF37)
+                                          .withValues(alpha: 0.55),
+                                      width: 1.1,
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: const Color(0xFFD4AF37)
+                                            .withValues(alpha: 0.12),
+                                        blurRadius: 8,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ],
+                                  ),
+                                  child: _buildKaraokeText(
+                                    sanskritText,
+                                    sanskritBaseStyle,
+                                    'sanskrit',
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+                              if (rawHindi.isNotEmpty) ...[
+                                Container(
+                                  key: _hindiKey,
+                                  child: _divider('भावार्थ', devanagari: true),
+                                ),
+                                const SizedBox(height: 8),
+                                _buildKaraokeText(
+                                  rawHindi,
+                                  hindiStyle,
+                                  'hindi',
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+                            ];
+                          })(),
 
-                              'sanskrit',
+                          // English Translation intentionally hidden per client requirement (Sanskrit/Awadhi + Hindi Bhavarth only)
+
+                          // ── Sacred Dharmik Page Footer (Diyas + Shubham Bhavatu) ──
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Text('🪔', style: TextStyle(fontSize: 14)),
+                                const SizedBox(width: 8),
+                                Text(
+                                  '❖  ॥ शुभम् भवतु ॥  ❖',
+                                  style: GoogleFonts.notoSerifDevanagari(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: const Color(0xFF9A3412).withValues(alpha: 0.8),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                const Text('🪔', style: TextStyle(fontSize: 14)),
+                              ],
                             ),
-
-                            const SizedBox(height: 16),
-                          ],
-
-                          // ── Transliteration intentionally hidden ──
-
-                          // ── Hindi Meaning (भावार्थ) ──
-                          if (rawHindi.isNotEmpty) ...[
-                            Container(
-                              key: _hindiKey,
-
-                              child: _divider('भावार्थ', devanagari: true),
-                            ),
-
-                            const SizedBox(height: 8),
-
-                            _buildKaraokeText(
-                              rawHindi,
-
-                              GoogleFonts.notoSerifDevanagari(
-                                fontSize: 16,
-                                height: 1.7,
-                                color: bodyColor.withValues(alpha: 0.95),
-                                fontWeight: FontWeight.w500,
-                              ),
-
-                              'hindi',
-                            ),
-
-                            const SizedBox(height: 16),
-                          ],
-
-                          // ── English Translation ──
-                          if (rawEnglish.isNotEmpty) ...[
-                            Container(
-                              key: _englishKey,
-
-                              child: _divider('English Translation'),
-                            ),
-
-                            const SizedBox(height: 8),
-
-                            _buildKaraokeText(
-                              rawEnglish,
-
-                              GoogleFonts.outfit(
-                                fontSize: 14.5,
-                                height: 1.65,
-                                color: bodyColor.withValues(alpha: 0.92),
-                                fontWeight: FontWeight.w500,
-                              ),
-
-                              'english',
-                            ),
-
-                            const SizedBox(height: 12),
-                          ],
+                          ),
                         ],
                       ),
                     ),
